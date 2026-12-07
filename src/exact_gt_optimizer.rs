@@ -7,8 +7,9 @@ This approach assigns no partial credit, even if there are sequences "close" to 
 ## Example usage
 ```rust
 use aardvark_bio::data_types::coordinates::Coordinates;
+use aardvark_bio::data_types::loaded_variant::LoadedVariant;
 use aardvark_bio::data_types::variants::Variant;
-use aardvark_bio::data_types::phase_enums::Allele;
+use aardvark_bio::data_types::phase_enums::{Allele, PhasedZygosity};
 use aardvark_bio::exact_gt_optimizer::optimize_gt_alleles;
 
 // create a simple reference string with coordinates for the region
@@ -18,7 +19,11 @@ let coordinates = Coordinates::new("mock".to_string(), 0, reference.len() as u64
 // create a truth variants with allele state, copy for query (exact match)
 let truth_variants = vec![
     // 0-based position is 5, C>G SNV
-    Variant::new_snv(0, 5, b"C".to_vec(), b"G".to_vec()).unwrap()
+    LoadedVariant::new(
+        Variant::new_snv(0, 5, b"C".to_vec(), b"G".to_vec()).unwrap(),
+        PhasedZygosity::HomozygousAlternate,
+        None
+    )
 ];
 let truth_alleles = vec![
     Allele::Alternate
@@ -46,6 +51,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 
 use crate::data_types::coordinates::Coordinates;
+use crate::data_types::loaded_variant::LoadedVariant;
 use crate::data_types::phase_enums::Allele;
 use crate::data_types::variants::Variant;
 use crate::dwfa::haplotype_dwfa::{HapDWFAError, HaplotypeDWFA};
@@ -98,17 +104,17 @@ impl OptimizedAlleles {
 /// * `reference` - the full reference chromosome from coordinates.chrom
 /// * `coordinates` - the coordinates of the region we are comparing
 /// * `truth_variants` - the provided set of truth variants
-/// * `truth_alleles` - the provided set of alleles
+/// * `truth_alleles` - the provided set of alleles, aligned with `truth_variants`
 /// * `query_variants` - the set of query variants
-/// * `query_alleles` - the provided set of alleles
+/// * `query_alleles` - the provided set of alleles, aligned with `query_variants`
 /// # Errors
 /// * if there are errors from DWFA extension or finalization
 /// # Panics
 /// * if an unsupported zygosity is provided
 pub fn optimize_gt_alleles(
     reference: &[u8], coordinates: &Coordinates,
-    truth_variants: &[Variant], truth_alleles: &[Allele],
-    query_variants: &[Variant], query_alleles: &[Allele],
+    truth_variants: &[LoadedVariant], truth_alleles: &[Allele],
+    query_variants: &[LoadedVariant], query_alleles: &[Allele],
 ) -> anyhow::Result<OptimizedAlleles> {
     // do some sanity checks
     if truth_variants.len() != truth_alleles.len() {
@@ -120,11 +126,13 @@ pub fn optimize_gt_alleles(
     }
 
     debug!("Truth variants:");
-    for (v, a) in truth_variants.iter().zip(truth_alleles.iter()) {
+    for (loaded, a) in truth_variants.iter().zip(truth_alleles.iter()) {
+        let v = loaded.variant();
         debug!("\t{a:?} => {} {:?} {:?}", v.position(), v.allele0(), v.allele1());
     }
     debug!("Query variants:");
-    for (v, a) in query_variants.iter().zip(query_alleles.iter()) {
+    for (loaded, a) in query_variants.iter().zip(query_alleles.iter()) {
+        let v = loaded.variant();
         debug!("\t{a:?} => {} {:?} {:?}", v.position(), v.allele0(), v.allele1());
     }
 
@@ -239,9 +247,9 @@ pub fn optimize_gt_alleles(
         // now get the relevant variant info depending on truth/query
         let (variant_index, is_truth) = all_variant_order[order_index];
         let (current_variant, current_allele) = if is_truth {
-            (&truth_variants[variant_index], truth_alleles[variant_index])
+            (truth_variants[variant_index].variant(), truth_alleles[variant_index])
         } else {
-            (&query_variants[variant_index], query_alleles[variant_index])
+            (query_variants[variant_index].variant(), query_alleles[variant_index])
         };
 
         // get the sync point we can use, which is up to the start of the next variant
@@ -250,7 +258,11 @@ pub fn optimize_gt_alleles(
             coordinates.end() as usize
         } else {
             let (nvi, nt) = all_variant_order[order_index+1];
-            if nt { truth_variants[nvi].position() as usize } else { query_variants[nvi].position() as usize }
+            if nt {
+                truth_variants[nvi].variant().position() as usize
+            } else {
+                query_variants[nvi].variant().position() as usize
+            }
         };
         let sync_extension = Some(next_var_pos);
 
@@ -493,6 +505,19 @@ fn is_allowed_error(error: &HapDWFAError) -> bool {
 mod tests {
     use super::*;
 
+    use crate::data_types::phase_enums::PhasedZygosity;
+
+    /// Wraps variants the allele optimizer only reads through `variant()`.
+    /// All variants are assumed to be homozygous alternate with no phase set.
+    /// # Arguments
+    /// * `variants` - variants to bundle with a placeholder zygosity
+    fn loaded(variants: &[Variant]) -> Vec<LoadedVariant> {
+        variants.iter().cloned()
+            .map(|variant| LoadedVariant::new(variant, PhasedZygosity::HomozygousAlternate, None))
+            .collect()
+    }
+
+
     #[test]
     fn test_exact_match_node() {
         // simple test for the diplotype level
@@ -539,8 +564,8 @@ mod tests {
 
         let result = optimize_gt_alleles(
             reference, &coordinates,
-            &truth_variants, &truth_alleles,
-            &query_variants, &query_alleles
+            &loaded(&truth_variants), &truth_alleles,
+            &loaded(&query_variants), &query_alleles
         ).unwrap();
 
         assert!(result.is_exact_match());
@@ -564,8 +589,8 @@ mod tests {
 
         let result = optimize_gt_alleles(
             reference, &coordinates,
-            &truth_variants, &truth_alleles,
-            &query_variants, &query_alleles
+            &loaded(&truth_variants), &truth_alleles,
+            &loaded(&query_variants), &query_alleles
         ).unwrap();
 
         assert!(!result.is_exact_match());
@@ -589,8 +614,8 @@ mod tests {
         
         let result = optimize_gt_alleles(
             reference, &coordinates,
-            &truth_variants, &truth_alleles,
-            &query_variants, &query_alleles
+            &loaded(&truth_variants), &truth_alleles,
+            &loaded(&query_variants), &query_alleles
         ).unwrap();
 
         assert!(!result.is_exact_match());
@@ -620,8 +645,8 @@ mod tests {
         
         let result = optimize_gt_alleles(
             reference, &coordinates,
-            &truth_variants, &truth_alleles,
-            &query_variants, &query_alleles
+            &loaded(&truth_variants), &truth_alleles,
+            &loaded(&query_variants), &query_alleles
         ).unwrap();
 
         assert!(result.is_exact_match());

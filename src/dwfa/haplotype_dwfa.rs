@@ -2,7 +2,6 @@
 use crate::data_types::phase_enums::Allele;
 use crate::data_types::variants::Variant;
 use crate::dwfa::dynamic_wfa::{DWFAError, DWFALite};
-use crate::util::sequence_alignment::edit_distance;
 
 #[derive(thiserror::Error, Debug)]
 pub enum HapDWFAError {
@@ -10,6 +9,8 @@ pub enum HapDWFAError {
     DError { error: DWFAError },
     #[error("cannot extend Allele::Unknown")]
     UnknownAllele,
+    #[error("failed to compute variant edit distance: {error}")]
+    VariantDistance { error: anyhow::Error },
 }
 
 /// Haplotype-specific details. This node does not track the comparators for efficiency, so they must be provided with each call.
@@ -197,7 +198,9 @@ impl HaplotypeTracker {
                     true
                 } else {
                     // incompatible, so just ignore it; but we need to add the ED as incompatible cost
-                    self.variant_skip_distance += edit_distance(variant.allele0(), variant.allele1());
+                    let distance = variant.alt_ed()
+                        .map_err(|error| HapDWFAError::VariantDistance { error })?;
+                    self.variant_skip_distance += distance;
                     false
                 }
             }

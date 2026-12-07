@@ -8,6 +8,7 @@ The regions are intended to be processed in parallel, and each region is compare
 ```rust
 use aardvark_bio::data_types::compare_region::CompareRegion;
 use aardvark_bio::data_types::coordinates::Coordinates;
+use aardvark_bio::data_types::loaded_variant::LoadedVariant;
 use aardvark_bio::data_types::phase_enums::PhasedZygosity;
 use aardvark_bio::data_types::variants::Variant;
 use aardvark_bio::data_types::summary_metrics::{SummaryGtMetrics, SummaryMetrics};
@@ -24,19 +25,19 @@ reference_genome.add_contig(
 // create a problem to solve; this is a simple SNV in the middle of the sequence
 let coordinates = Coordinates::new("mock_chr1".to_string(), 0, 10); // ACCGTTACCA
 let truth_variants = vec![
-    Variant::new_snv(0, 2, b"C".to_vec(), b"G".to_vec()).unwrap()
-];
-let truth_zygosity = vec![
-    PhasedZygosity::PhasedHet10
+    LoadedVariant::new(
+        Variant::new_snv(0, 2, b"C".to_vec(), b"G".to_vec()).unwrap(),
+        PhasedZygosity::PhasedHet10,
+        None
+    )
 ];
 
 // create a query set that is the same as the truth set
 let query_variants = truth_variants.clone();
-let query_zygosity = truth_zygosity.clone();
 
 // put it all into a CompareRegion object for the solver
 let problem = CompareRegion::new(
-    0, coordinates, truth_variants, truth_zygosity, query_variants, query_zygosity
+    0, coordinates, truth_variants, query_variants
 ).unwrap();
 
 // solve the problem
@@ -71,10 +72,11 @@ use crate::data_types::compare_benchmark::{CompareBenchmark, SequenceBundle};
 use crate::data_types::compare_region::CompareRegion;
 use crate::data_types::coordinates::Coordinates;
 use crate::data_types::grouped_metrics::MetricsType;
+use crate::data_types::loaded_variant::LoadedVariant;
 use crate::data_types::phase_enums::{Allele, Haplotype, PhasedZygosity};
 use crate::data_types::summary_metrics::SummaryMetrics;
 use crate::data_types::variant_metrics::VariantSource;
-use crate::data_types::variants::{Variant, VariantType};
+use crate::data_types::variants::VariantType;
 use crate::exact_gt_optimizer::optimize_gt_alleles;
 use crate::parsing::stratifications::Stratifications;
 use crate::query_optimizer::{optimize_sequences, OptimizedHaplotypes};
@@ -134,9 +136,7 @@ pub fn solve_compare_region(
     // pull out the relevant problem info
     let reference = reference_genome.get_full_chromosome(coordinates.chrom()); // will panic if chrom is not present
     let truth_variants = problem.truth_variants();
-    let raw_truth_zygosity = problem.truth_zygosity();
     let query_variants = problem.query_variants();
-    let raw_query_zygosity = problem.query_zygosity();
 
     // pull out the reference sequence also
     let ref_start = coordinates.start() as usize;
@@ -146,8 +146,8 @@ pub fn solve_compare_region(
     // first, generate the best query sequences based on the truth sequences
     let all_optimized_haplotypes = optimize_sequences(
         reference, coordinates,
-        truth_variants, raw_truth_zygosity,
-        query_variants, raw_query_zygosity,
+        truth_variants,
+        query_variants,
         compare_config.max_branch_factor
     )?;
     debug!("B#{problem_id} Found {} equal solutions, scoring by ALT flips...", all_optimized_haplotypes.len());
@@ -283,7 +283,7 @@ pub fn solve_compare_region(
 #[allow(clippy::too_many_arguments)]
 fn compare_expected_observed(
     problem_id: u64, ed1: usize, ed2: usize,
-    variants: &[Variant],
+    variants: &[LoadedVariant],
     exp_hap1: &[Allele], obs_hap1: &[Allele],
     exp_hap2: &[Allele], obs_hap2: &[Allele],
 ) -> anyhow::Result<CompareBenchmark> {
@@ -301,7 +301,8 @@ fn compare_expected_observed(
     // zip and iterate
     let zip1 = exp_hap1.iter().cloned().zip(obs_hap1.iter().cloned());
     let zip2 = exp_hap2.iter().cloned().zip(obs_hap2.iter().cloned());
-    for (v, ((exp_h1, obs_h1), (exp_h2, obs_h2))) in variants.iter().zip(zip1.zip(zip2)) {
+    for (loaded, ((exp_h1, obs_h1), (exp_h2, obs_h2))) in variants.iter().zip(zip1.zip(zip2)) {
+        let v = loaded.variant();
         if exp_h1 == Allele::Excluded || exp_h2 == Allele::Excluded {
             ensure!(
                 exp_h1 == Allele::Excluded && exp_h2 == Allele::Excluded
@@ -387,8 +388,8 @@ fn add_basepair_stats(
         // for each variant type, we need to filter the right variants in, and then re-compute
         for &filter_type in SUPPORTED_VARIANT_TYPES.iter() {
             // first, we filter the query sequence by variant type to get TP & FP; FNs have to be ignored since we filtered query, TP may be different
-            let (filt_qv, filt_qz): (Vec<Variant>, Vec<PhasedZygosity>) = query_variants.iter().zip(query_zygosity.iter())
-                .filter_map(|(qv, &qz)| if qv.variant_type() == filter_type && qz != PhasedZygosity::Excluded {
+            let (filt_qv, filt_qz): (Vec<LoadedVariant>, Vec<PhasedZygosity>) = query_variants.iter().zip(query_zygosity.iter())
+                .filter_map(|(qv, &qz)| if qv.variant().variant_type() == filter_type && qz != PhasedZygosity::Excluded {
                     // put the clones here to reduce overhead
                     Some((qv.clone(), qz))
                 } else {
@@ -415,8 +416,8 @@ fn add_basepair_stats(
             };
 
             // second, we filter the truth sequence by variant type to get TP & FN; FPs have to be ignored since we filtered query, TP may be different
-            let (filt_tv, filt_tz): (Vec<Variant>, Vec<PhasedZygosity>) = truth_variants.iter().zip(truth_zygosity.iter())
-                .filter_map(|(tv, &tz)| if tv.variant_type() == filter_type && tz != PhasedZygosity::Excluded {
+            let (filt_tv, filt_tz): (Vec<LoadedVariant>, Vec<PhasedZygosity>) = truth_variants.iter().zip(truth_zygosity.iter())
+                .filter_map(|(tv, &tz)| if tv.variant().variant_type() == filter_type && tz != PhasedZygosity::Excluded {
                     // put the clones here to reduce overhead
                     Some((tv.clone(), tz))
                 } else {
@@ -529,13 +530,15 @@ fn record_basepair_compare_metrics(
 /// * `query_zygosity` - optimizer zygosity aligned with `query_variants`
 fn add_record_basepair_stats(
     bench_result: &mut CompareBenchmark,
-    truth_variants: &[Variant], truth_zygosity: &[PhasedZygosity],
-    query_variants: &[Variant], query_zygosity: &[PhasedZygosity]
+    truth_variants: &[LoadedVariant], truth_zygosity: &[PhasedZygosity],
+    query_variants: &[LoadedVariant], query_zygosity: &[PhasedZygosity]
 ) -> anyhow::Result<()> {
     // count the total number of each basepair type in the kept alleles
     let mut truth_total = 0;
     let mut truth_total_by_vt: BTreeMap<VariantType, u64> = Default::default();
-    for (variant, zygosity) in truth_variants.iter().zip(truth_zygosity.iter()) {
+    for (loaded, zygosity) in truth_variants.iter().zip(truth_zygosity.iter()) {
+        let variant = loaded.variant();
+
         // the total count is the zygosity count times the raw allele space
         let zyg_count = zygosity.to_allele_count() as u64;
         let count_value = zyg_count * variant.raw_allele_space() as u64;
@@ -548,7 +551,9 @@ fn add_record_basepair_stats(
     // do the same for the query
     let mut query_total = 0;
     let mut query_total_by_vt: BTreeMap<VariantType, u64> = Default::default();
-    for (variant, zygosity) in query_variants.iter().zip(query_zygosity.iter()) {
+    for (loaded, zygosity) in query_variants.iter().zip(query_zygosity.iter()) {
+        let variant = loaded.variant();
+
         // the total count is the zygosity count times the raw allele space
         let zyg_count = zygosity.to_allele_count() as u64;
         let count_value = zyg_count * variant.raw_allele_space() as u64;
@@ -720,7 +725,7 @@ Another idea:
 /// # Panics
 /// * if the region specified is not in the reference genome
 fn generate_haplotype_sequence(
-    reference_genome: &ReferenceGenome, region: &Coordinates, variants: &[Variant], zygosities: &[PhasedZygosity], haplotype: Haplotype
+    reference_genome: &ReferenceGenome, region: &Coordinates, variants: &[LoadedVariant], zygosities: &[PhasedZygosity], haplotype: Haplotype
 ) -> anyhow::Result<(Vec<u8>, usize)> {
     // convert the zygosity + haplotype phase into an allele series
     let mut alleles = Vec::<Allele>::with_capacity(zygosities.len());
@@ -754,7 +759,7 @@ fn generate_haplotype_sequence(
 /// # Panics
 /// * if the region specified is not in the reference genome
 fn generate_allele_sequence(
-    reference_genome: &ReferenceGenome, region: &Coordinates, variants: &[Variant], alleles: &[Allele]
+    reference_genome: &ReferenceGenome, region: &Coordinates, variants: &[LoadedVariant], alleles: &[Allele]
 ) -> anyhow::Result<(Vec<u8>, usize)> {
     if variants.len() != alleles.len() {
         bail!("variants and alleles must be the same length");
@@ -764,7 +769,8 @@ fn generate_allele_sequence(
     let mut current_ref_position = region.start() as usize;
     let mut current_sequence = vec![];
     let mut failed_ed = 0;
-    for (variant, &allele) in variants.iter().zip(alleles.iter()) {
+    for (loaded, &allele) in variants.iter().zip(alleles.iter()) {
+        let variant = loaded.variant();
         if allele == Allele::Excluded {
             // optional allele left out of the haplotype
             continue;
@@ -816,8 +822,25 @@ fn generate_allele_sequence(
 mod tests {
     use crate::data_types::summary_metrics::{SummaryGtMetrics, SummaryMetrics};
     use crate::data_types::variant_metrics::{Classification, VariantMetrics, VariantSource};
+    use crate::data_types::variants::Variant;
 
     use super::*;
+
+    /// Bundles variants with the zygosity the test used to pass separately.
+    /// # Arguments
+    /// * `variants` - variants aligned with `zygosity`
+    /// * `zygosity` - one zygosity per variant
+    fn load_pair(variants: Vec<Variant>, zygosity: Vec<PhasedZygosity>) -> Vec<LoadedVariant> {
+        variants.into_iter().zip(zygosity).map(|(variant, zygosity)| LoadedVariant::new(variant, zygosity, None)).collect()
+    }
+
+    /// Wraps variants the sequence helpers only read through `variant()`.
+    /// # Arguments
+    /// * `variants` - variants to bundle with a placeholder zygosity
+    fn as_loaded(variants: &[Variant]) -> Vec<LoadedVariant> {
+        variants.iter().cloned().map(|variant| LoadedVariant::new(variant, PhasedZygosity::HomozygousAlternate, None)).collect()
+    }
+
 
     /// Helper function that builds a tiny reference genome we can repeatedly use
     fn generate_simple_reference() -> ReferenceGenome {
@@ -842,13 +865,13 @@ mod tests {
             PhasedZygosity::PhasedHet10
         ];
         let (hap1_test, ed1) = generate_haplotype_sequence(
-            &reference_genome, &region, &variants, &zygosities, Haplotype::Hap1
+            &reference_genome, &region, &as_loaded(&variants), &zygosities, Haplotype::Hap1
         ).unwrap();
         assert_eq!(&hap1_test, b"TACCACGACT"); // SNP at pos 10 in 5-15: TACCAGGACT -> TACCACGACT
         assert_eq!(ed1, 0);
 
         let (hap2_test, ed2) = generate_haplotype_sequence(
-            &reference_genome, &region, &variants, &zygosities, Haplotype::Hap2
+            &reference_genome, &region, &as_loaded(&variants), &zygosities, Haplotype::Hap2
         ).unwrap();
         assert_eq!(&hap2_test, b"TACCAGGACT"); // no SNP, should match reference
         assert_eq!(ed2, 0);
@@ -870,13 +893,13 @@ mod tests {
             PhasedZygosity::PhasedHet01
         ];
         let (hap1_test, ed1) = generate_haplotype_sequence(
-            &reference_genome, &region, &variants, &zygosities, Haplotype::Hap1
+            &reference_genome, &region, &as_loaded(&variants), &zygosities, Haplotype::Hap1
         ).unwrap();
         assert_eq!(&hap1_test, b"ACCGTACCA"); // ACCGTTACCA -> ACCGTACCA
         assert_eq!(ed1, 0);
 
         let (hap2_test, ed2) = generate_haplotype_sequence(
-            &reference_genome, &region, &variants, &zygosities, Haplotype::Hap2
+            &reference_genome, &region, &as_loaded(&variants), &zygosities, Haplotype::Hap2
         ).unwrap();
         assert_eq!(&hap2_test, b"ACCGGTACCA"); // ACCGTTACCA -> ACCGGTACCA
         assert_eq!(ed2, 0);
@@ -898,13 +921,13 @@ mod tests {
             PhasedZygosity::HomozygousAlternate
         ];
         let (hap1_test, ed1) = generate_haplotype_sequence(
-            &reference_genome, &region, &variants, &zygosities, Haplotype::Hap1
+            &reference_genome, &region, &as_loaded(&variants), &zygosities, Haplotype::Hap1
         ).unwrap();
         assert_eq!(&hap1_test, b"ACCGGTACCA"); // ACCGTTACCA -> ACCGGTACCA
         assert_eq!(ed1, 0);
 
         let (hap2_test, ed2) = generate_haplotype_sequence(
-            &reference_genome, &region, &variants, &zygosities, Haplotype::Hap2
+            &reference_genome, &region, &as_loaded(&variants), &zygosities, Haplotype::Hap2
         ).unwrap();
         assert_eq!(&hap2_test, b"ACCGTACCA"); // ACCGTTACCA -> ACCGTACCA
         assert_eq!(ed2, 1);
@@ -924,9 +947,7 @@ mod tests {
         ];
         let query_variants = truth_variants.clone();
         let query_zygosity = truth_zygosity.clone();
-        let problem = CompareRegion::new(
-            0, coordinates, truth_variants, truth_zygosity, query_variants, query_zygosity
-        ).unwrap();
+        let problem = CompareRegion::new(0, coordinates, load_pair(truth_variants, truth_zygosity), load_pair(query_variants, query_zygosity)).unwrap();
 
         let result = solve_compare_region(&problem, &reference_genome, Default::default(), None).unwrap();
         assert_eq!(result.total_ed(), 0); // should be exact paths
@@ -969,9 +990,7 @@ mod tests {
         let query_zygosity = vec![
             PhasedZygosity::PhasedHet01
         ];
-        let problem = CompareRegion::new(
-            0, coordinates, truth_variants, truth_zygosity, query_variants, query_zygosity
-        ).unwrap();
+        let problem = CompareRegion::new(0, coordinates, load_pair(truth_variants, truth_zygosity), load_pair(query_variants, query_zygosity)).unwrap();
 
         let result = solve_compare_region(&problem, &reference_genome, Default::default(), None).unwrap();
         assert_eq!(result.total_ed(), 0); // should be exact paths
@@ -1016,9 +1035,7 @@ mod tests {
             PhasedZygosity::PhasedHet10
         ];
 
-        let problem = CompareRegion::new(
-            0, coordinates, truth_variants, truth_zygosity, query_variants, query_zygosity
-        ).unwrap();
+        let problem = CompareRegion::new(0, coordinates, load_pair(truth_variants, truth_zygosity), load_pair(query_variants, query_zygosity)).unwrap();
 
         let result = solve_compare_region(&problem, &reference_genome, Default::default(), None).unwrap();
         assert_eq!(result.total_ed(), 0); // should be exact paths
@@ -1061,9 +1078,7 @@ mod tests {
             PhasedZygosity::HomozygousAlternate,
         ];
 
-        let problem = CompareRegion::new(
-            0, coordinates, truth_variants, truth_zygosity, query_variants, query_zygosity
-        ).unwrap();
+        let problem = CompareRegion::new(0, coordinates, load_pair(truth_variants, truth_zygosity), load_pair(query_variants, query_zygosity)).unwrap();
 
         let result = solve_compare_region(&problem, &reference_genome, Default::default(), None).unwrap();
         assert_eq!(result.total_ed(), 0); // should be exact paths
@@ -1097,9 +1112,7 @@ mod tests {
         ];
         let query_variants = vec![];
         let query_zygosity = vec![];
-        let problem = CompareRegion::new(
-            0, coordinates, truth_variants, truth_zygosity, query_variants, query_zygosity
-        ).unwrap();
+        let problem = CompareRegion::new(0, coordinates, load_pair(truth_variants, truth_zygosity), load_pair(query_variants, query_zygosity)).unwrap();
 
         let result = solve_compare_region(&problem, &reference_genome, Default::default(), None).unwrap();
         assert_eq!(result.total_ed(), 1); // 1 BP ed
@@ -1143,9 +1156,7 @@ mod tests {
             PhasedZygosity::HomozygousAlternate,
             PhasedZygosity::PhasedHet01
         ];
-        let problem = CompareRegion::new(
-            0, coordinates, truth_variants, truth_zygosity, query_variants, query_zygosity
-        ).unwrap();
+        let problem = CompareRegion::new(0, coordinates, load_pair(truth_variants, truth_zygosity), load_pair(query_variants, query_zygosity)).unwrap();
 
         let result = solve_compare_region(&problem, &reference_genome, Default::default(), None).unwrap();
         assert_eq!(result.total_ed(), 2); // two BP delta
@@ -1191,9 +1202,7 @@ mod tests {
             PhasedZygosity::PhasedHet01,
             PhasedZygosity::PhasedHet10
         ];
-        let problem = CompareRegion::new(
-            0, coordinates, truth_variants, truth_zygosity, query_variants, query_zygosity
-        ).unwrap();
+        let problem = CompareRegion::new(0, coordinates, load_pair(truth_variants, truth_zygosity), load_pair(query_variants, query_zygosity)).unwrap();
 
         let result = solve_compare_region(&problem, &reference_genome, Default::default(), None).unwrap();
         assert_eq!(result.total_ed(), 1); // path through graph is an exact match still
@@ -1232,9 +1241,7 @@ mod tests {
             PhasedZygosity::HomozygousAlternate
         ];
 
-        let problem = CompareRegion::new(
-            0, region, variants.clone(), zygosities.clone(), variants, zygosities
-        ).unwrap();
+        let problem = CompareRegion::new(0, region, load_pair(variants.clone(), zygosities.clone()), load_pair(variants, zygosities)).unwrap();
         let result = solve_compare_region(&problem, &reference_genome, Default::default(), None).unwrap();
 
         // our results should have two of the SNVs skipped, one in truth and one in query; this is because they can't get incorporated
@@ -1377,7 +1384,7 @@ mod tests {
     fn test_optional_query_matches_split_truth() {
         let (genome, shorts, long) = split_deletion_fixture();
         let coordinates = Coordinates::new("mock_chr1".to_string(), 0, genome.get_full_chromosome("mock_chr1").len() as u64);
-        let problem = CompareRegion::new(0, coordinates, shorts, hom_zyg(2), vec![long], hom_zyg(1)).unwrap();
+        let problem = CompareRegion::new(0, coordinates, load_pair(shorts, hom_zyg(2)), load_pair(vec![long], hom_zyg(1))).unwrap();
         let result = solve_compare_region(&problem, &genome, CompareConfig::default(), None).unwrap();
         assert_eq!(result.total_ed(), 0);
         assert!(result.query_variant_data().iter().all(|m| m.classification() == Classification::TruePositive));
@@ -1394,7 +1401,7 @@ mod tests {
     fn test_optional_truth_matches_split_query() {
         let (genome, shorts, long) = split_deletion_fixture();
         let coordinates = Coordinates::new("mock_chr1".to_string(), 0, genome.get_full_chromosome("mock_chr1").len() as u64);
-        let problem = CompareRegion::new(0, coordinates, vec![long], hom_zyg(1), shorts, hom_zyg(2)).unwrap();
+        let problem = CompareRegion::new(0, coordinates, load_pair(vec![long], hom_zyg(1)), load_pair(shorts, hom_zyg(2))).unwrap();
         let result = solve_compare_region(&problem, &genome, CompareConfig::default(), None).unwrap();
         assert_eq!(result.total_ed(), 0);
         assert!(result.truth_variant_data().iter().all(|m| m.classification() == Classification::TruePositive));
@@ -1413,13 +1420,13 @@ mod tests {
         let mut insertion = Variant::new_insertion(0, 0, b"A".to_vec(), alt).unwrap();
         insertion.set_optional();
 
-        let query_problem = CompareRegion::new(0, coordinates.clone(), vec![], vec![], vec![insertion.clone()], hom_zyg(1)).unwrap();
+        let query_problem = CompareRegion::new(0, coordinates.clone(), load_pair(vec![], vec![]), load_pair(vec![insertion.clone()], hom_zyg(1))).unwrap();
         let query_result = solve_compare_region(&query_problem, &genome, CompareConfig::default(), None).unwrap();
         assert_eq!(query_result.query_variant_data(), &[VariantMetrics::excluded(VariantSource::Query)]);
         assert_eq!(*query_result.group_metrics().joint_metrics().gt(), SummaryGtMetrics::new(0, 0, 0, 0, 0, 0));
         assert_eq!(*query_result.group_metrics().joint_metrics().basepair(), SummaryMetrics::new(0, 0, 0, 0));
 
-        let truth_problem = CompareRegion::new(1, coordinates, vec![insertion], hom_zyg(1), vec![], vec![]).unwrap();
+        let truth_problem = CompareRegion::new(1, coordinates, load_pair(vec![insertion], hom_zyg(1)), load_pair(vec![], vec![])).unwrap();
         let truth_result = solve_compare_region(&truth_problem, &genome, CompareConfig::default(), None).unwrap();
         assert_eq!(truth_result.truth_variant_data(), &[VariantMetrics::excluded(VariantSource::Truth)]);
         assert_eq!(*truth_result.group_metrics().joint_metrics().gt(), SummaryGtMetrics::new(0, 0, 0, 0, 0, 0));
@@ -1435,12 +1442,12 @@ mod tests {
         alt.extend(std::iter::repeat_n(b'N', 10));
         let insertion = Variant::new_insertion(0, 1, b"C".to_vec(), alt).unwrap();
 
-        let query_problem = CompareRegion::new(0, coordinates.clone(), vec![], vec![], vec![insertion.clone()], hom_zyg(1)).unwrap();
+        let query_problem = CompareRegion::new(0, coordinates.clone(), load_pair(vec![], vec![]), load_pair(vec![insertion.clone()], hom_zyg(1))).unwrap();
         let query_result = solve_compare_region(&query_problem, &genome, CompareConfig::default(), None).unwrap();
         assert_eq!(query_result.query_variant_data()[0].classification(), Classification::FalsePositive);
         assert_eq!(*query_result.group_metrics().joint_metrics().gt(), SummaryGtMetrics::new(0, 0, 0, 1, 0, 0));
 
-        let truth_problem = CompareRegion::new(1, coordinates, vec![insertion], hom_zyg(1), vec![], vec![]).unwrap();
+        let truth_problem = CompareRegion::new(1, coordinates, load_pair(vec![insertion], hom_zyg(1)), load_pair(vec![], vec![])).unwrap();
         let truth_result = solve_compare_region(&truth_problem, &genome, CompareConfig::default(), None).unwrap();
         assert_eq!(truth_result.truth_variant_data()[0].classification(), Classification::FalseNegative);
         assert_eq!(*truth_result.group_metrics().joint_metrics().gt(), SummaryGtMetrics::new(0, 1, 0, 0, 0, 0));
@@ -1455,7 +1462,7 @@ mod tests {
         partial.set_optional();
         let coordinates = Coordinates::new("mock_chr1".to_string(), 0, sequence.len() as u64);
         let problem = CompareRegion::new(
-            0, coordinates, vec![shorts[0].clone()], hom_zyg(1), vec![partial], hom_zyg(1)
+            0, coordinates, load_pair(vec![shorts[0].clone()], hom_zyg(1)), load_pair(vec![partial], hom_zyg(1))
         ).unwrap();
         let result = solve_compare_region(&problem, &genome, CompareConfig::default(), None).unwrap();
         assert_eq!(result.query_variant_data(), &[VariantMetrics::excluded(VariantSource::Query)]);

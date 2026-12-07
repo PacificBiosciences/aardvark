@@ -7,6 +7,7 @@ However, there are controls via the `MergeConfig` struct that allow for more fle
 ## Example usage
 ```rust
 use aardvark_bio::data_types::coordinates::Coordinates;
+use aardvark_bio::data_types::loaded_variant::LoadedVariant;
 use aardvark_bio::data_types::merge_benchmark::MergeClassification;
 use aardvark_bio::data_types::multi_region::MultiRegion;
 use aardvark_bio::data_types::phase_enums::PhasedZygosity;
@@ -22,19 +23,15 @@ reference_genome.add_contig(
 let coordinates = Coordinates::new("mock_chr1".to_string(), 0, 25);
 
 // create a 3-way merge of identical variants with different zygosity
+let variant = Variant::new_snv(0, 5, b"T".to_vec(), b"C".to_vec()).unwrap();
 let variants = vec![
-    vec![Variant::new_snv(0, 5, b"T".to_vec(), b"C".to_vec()).unwrap()],
-    vec![Variant::new_snv(0, 5, b"T".to_vec(), b"C".to_vec()).unwrap()],
-    vec![Variant::new_snv(0, 5, b"T".to_vec(), b"C".to_vec()).unwrap()],
-];
-let zygosity = vec![
-    vec![PhasedZygosity::HomozygousAlternate],
-    vec![PhasedZygosity::PhasedHet01],
-    vec![PhasedZygosity::HomozygousAlternate],
+    vec![LoadedVariant::new(variant.clone(), PhasedZygosity::HomozygousAlternate, None)],
+    vec![LoadedVariant::new(variant.clone(), PhasedZygosity::PhasedHet01, None)],
+    vec![LoadedVariant::new(variant, PhasedZygosity::HomozygousAlternate, None)],
 ];
 
 // put it all into a MultiRegion object and solve it; this one will fail because of the zygosity difference
-let problem = MultiRegion::new(0, coordinates.clone(), variants.clone(), zygosity).unwrap();
+let problem = MultiRegion::new(0, coordinates.clone(), variants).unwrap();
 let result = solve_merge_region(&problem, &reference_genome, MergeConfig::default()).unwrap();
 assert_eq!(result.merge_classification(), &MergeClassification::Different);
 
@@ -52,10 +49,10 @@ use log::debug;
 use rust_lib_reference_genome::reference_genome::ReferenceGenome;
 use std::collections::BTreeSet;
 
+use crate::data_types::loaded_variant::LoadedVariant;
 use crate::data_types::merge_benchmark::{MergeBenchmark, MergeClassification};
 use crate::data_types::multi_region::MultiRegion;
 use crate::data_types::phase_enums::PhasedZygosity;
-use crate::data_types::variants::Variant;
 use crate::query_optimizer::optimize_sequences;
 
 /// Controls what passes our merging process
@@ -117,8 +114,8 @@ pub fn solve_merge_region(problem: &MultiRegion, reference_genome: &ReferenceGen
 
     // first, build up the delta values as a shortcut
     let mut delta_scores = vec![];
-    for (variants, zygs) in problem.variants().iter().zip(problem.zygosity().iter()) {
-        delta_scores.push(variant_delta_length(variants, zygs)?);
+    for variants in problem.variants().iter() {
+        delta_scores.push(variant_delta_length(variants)?);
         // delta_scores.push(0);
     }
 
@@ -126,16 +123,15 @@ pub fn solve_merge_region(problem: &MultiRegion, reference_genome: &ReferenceGen
     let mut all_identical = true;
     let mut no_conflict = true;
     let mut match_sets: Vec<BTreeSet<usize>> = vec![Default::default(); problem.variants().len()];
-    for (i, (v1, z1)) in problem.variants().iter().zip(problem.zygosity().iter()).enumerate() {
+    for (i, v1) in problem.variants().iter().enumerate() {
         match_sets[i].insert(i);
         for j in (i+1)..problem.variants().len() {
             let v2 = &problem.variants()[j];
-            let z2 = &problem.zygosity()[j];
 
             let exact_match = if delta_scores[i] == delta_scores[j] {
                 // check the basepair level analysis
                 let all_opt_haps = optimize_sequences(
-                    reference, coordinates, v1, z1, v2, z2, merge_strategy.max_branch_factor()
+                    reference, coordinates, v1, v2, merge_strategy.max_branch_factor()
                 )?;
 
                 // we don't care which one is selected, we just want to check if the optimal score is ED=0
@@ -199,21 +195,20 @@ pub fn solve_merge_region(problem: &MultiRegion, reference_genome: &ReferenceGen
     Ok(MergeBenchmark::new(problem_id, classification))
 }
 
-/// Calculates the total size delta for a collection of variants and zygosities.
+/// Calculates the total size delta for a collection of variants.
 /// For example, a 1 bp homozygous insertion would be +2, while a heterozygous 3 bp deletion would be -3.
 /// SNPs have no impact on length.
 /// # Arguments
-/// * `variants` - the set of variants
-/// * `zygosities` - the corresponding set of zygosities
+/// * `variants` - the loaded variants
 /// # Errors
-/// * if the number of variants and zygosities are not equal
 /// * if an unknown zygosity is provided
-pub fn variant_delta_length(variants: &[Variant], zygosities: &[PhasedZygosity]) -> anyhow::Result<i64> {
+pub fn variant_delta_length(variants: &[LoadedVariant]) -> anyhow::Result<i64> {
     let mut total_delta = 0;
-    ensure!(variants.len() == zygosities.len(), "Variants and zygosities must be the same length");
 
-    for (v, z) in variants.iter().zip(zygosities.iter()) {
-        ensure!(*z != PhasedZygosity::Unknown, "Zygosity cannot be unknown");
+    for loaded in variants.iter() {
+        let v = loaded.variant();
+        let z = loaded.zygosity();
+        ensure!(z != PhasedZygosity::Unknown, "Zygosity cannot be unknown");
         let v_delta = v.allele1().len() as i64 - v.allele0().len() as i64;
         let z_weight = z.to_allele_count() as i64;
         total_delta += v_delta * z_weight;
@@ -229,6 +224,16 @@ mod tests {
     use crate::data_types::variants::Variant;
 
     use super::*;
+
+    /// Zips each input's variants with its zygosity.
+    /// # Arguments
+    /// * `variants` - one variant list per input
+    /// * `zygosity` - one zygosity list per input, aligned with `variants`
+    fn inputs(variants: Vec<Vec<Variant>>, zygosity: Vec<Vec<PhasedZygosity>>) -> Vec<Vec<LoadedVariant>> {
+        variants.into_iter().zip(zygosity).map(|(variants, zygosity)| {
+            variants.into_iter().zip(zygosity).map(|(variant, zygosity)| LoadedVariant::new(variant, zygosity, None)).collect()
+        }).collect()
+    }
 
     /// Helper function that builds a tiny reference genome we can repeatedly use
     fn generate_simple_reference() -> ReferenceGenome {
@@ -254,7 +259,7 @@ mod tests {
             vec![PhasedZygosity::HomozygousAlternate],
             vec![PhasedZygosity::HomozygousAlternate],
         ];
-        let problem = MultiRegion::new(0, coordinates.clone(), variants.clone(), zygosity).unwrap();
+        let problem = MultiRegion::new(0, coordinates.clone(), inputs(variants.clone(), zygosity)).unwrap();
 
         let result = solve_merge_region(&problem, &reference_genome, MergeConfig::default()).unwrap();
         assert_eq!(result.merge_classification(), &MergeClassification::BasepairIdentical);
@@ -265,7 +270,7 @@ mod tests {
             vec![PhasedZygosity::HomozygousAlternate],
             vec![PhasedZygosity::PhasedHet01]
         ];
-        let problem = MultiRegion::new(0, coordinates, variants, zygosity).unwrap();
+        let problem = MultiRegion::new(0, coordinates, inputs(variants, zygosity)).unwrap();
 
         let result = solve_merge_region(&problem, &reference_genome, MergeConfig::default()).unwrap();
         assert_eq!(result.merge_classification(), &MergeClassification::Different);
@@ -286,7 +291,7 @@ mod tests {
             vec![PhasedZygosity::HomozygousAlternate],
             vec![],
         ];
-        let problem = MultiRegion::new(0, coordinates.clone(), variants.clone(), zygosity).unwrap();
+        let problem = MultiRegion::new(0, coordinates.clone(), inputs(variants.clone(), zygosity)).unwrap();
         let merge_config = MergeConfigBuilder::default().no_conflict_enabled(true).build().unwrap();
 
         let result = solve_merge_region(&problem, &reference_genome, merge_config).unwrap();
@@ -303,7 +308,7 @@ mod tests {
             vec![PhasedZygosity::HomozygousAlternate],
             vec![PhasedZygosity::PhasedHet01]
         ];
-        let problem = MultiRegion::new(0, coordinates, variants, zygosity).unwrap();
+        let problem = MultiRegion::new(0, coordinates, inputs(variants, zygosity)).unwrap();
 
         let result = solve_merge_region(&problem, &reference_genome, merge_config).unwrap();
         assert_eq!(result.merge_classification(), &MergeClassification::Different);
@@ -324,7 +329,7 @@ mod tests {
             vec![PhasedZygosity::HomozygousAlternate],
             vec![],
         ];
-        let problem = MultiRegion::new(0, coordinates.clone(), variants.clone(), zygosity).unwrap();
+        let problem = MultiRegion::new(0, coordinates.clone(), inputs(variants.clone(), zygosity)).unwrap();
         let merge_config = MergeConfigBuilder::default().majority_voting_enabled(true).build().unwrap();
 
         let result = solve_merge_region(&problem, &reference_genome, merge_config).unwrap();
@@ -341,7 +346,7 @@ mod tests {
             vec![],
             vec![PhasedZygosity::PhasedHet01]
         ];
-        let problem = MultiRegion::new(0, coordinates, variants, zygosity).unwrap();
+        let problem = MultiRegion::new(0, coordinates, inputs(variants, zygosity)).unwrap();
 
         let result = solve_merge_region(&problem, &reference_genome, merge_config).unwrap();
         assert_eq!(result.merge_classification(), &MergeClassification::Different);
@@ -361,11 +366,11 @@ mod tests {
         ];
 
         // test them individually
-        assert_eq!(variant_delta_length(&variants[0..1], &zygs[0..1]).unwrap(), 0);
-        assert_eq!(variant_delta_length(&variants[1..2], &zygs[1..2]).unwrap(), -7);
-        assert_eq!(variant_delta_length(&variants[2..3], &zygs[2..3]).unwrap(), 4);
+        assert_eq!(variant_delta_length(&inputs(vec![variants[0..1].to_vec()], vec![zygs[0..1].to_vec()])[0]).unwrap(), 0);
+        assert_eq!(variant_delta_length(&inputs(vec![variants[1..2].to_vec()], vec![zygs[1..2].to_vec()])[0]).unwrap(), -7);
+        assert_eq!(variant_delta_length(&inputs(vec![variants[2..3].to_vec()], vec![zygs[2..3].to_vec()])[0]).unwrap(), 4);
 
         // test them combined
-        assert_eq!(variant_delta_length(&variants, &zygs).unwrap(), -3);
+        assert_eq!(variant_delta_length(&inputs(vec![variants.to_vec()], vec![zygs.to_vec()])[0]).unwrap(), -3);
     }
 }

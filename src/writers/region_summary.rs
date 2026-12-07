@@ -2,12 +2,14 @@
 use noodles::bgzf;
 use serde::Serialize;
 use std::fs::File;
+use std::io::Write;
 use std::path::Path;
 
 use crate::data_types::compare_benchmark::CompareBenchmark;
 use crate::data_types::compare_region::CompareRegion;
 use crate::data_types::summary_metrics::{SummaryGtMetrics, SummaryMetrics};
 use crate::data_types::grouped_metrics::MetricsType;
+use crate::writers::shared_header::create_generic_header;
 
 /// This is a wrapper for writing out summary stats to a file
 pub struct RegionSummaryWriter {
@@ -102,7 +104,12 @@ impl RegionSummaryWriter {
         // modify the delimiter to "," if it ends with .csv
         let delimiter: u8 = b'\t';
         let w_threads = std::num::NonZeroUsize::new(threads.clamp(1, 4)).unwrap();
-        let gzip_writer = bgzf::io::MultithreadedWriter::with_worker_count(w_threads, File::create(filename)?);
+        let mut gzip_writer = bgzf::io::MultithreadedWriter::with_worker_count(w_threads, File::create(filename)?);
+
+        // add the shared header before the CSV writer starts
+        gzip_writer.write_all(create_generic_header().as_bytes())?;
+        gzip_writer.write_all(b"\n")?;
+
         let csv_writer= csv::WriterBuilder::new()
             .delimiter(delimiter)
             .from_writer(gzip_writer);

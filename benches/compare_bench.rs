@@ -4,6 +4,7 @@
 
 use aardvark_bio::data_types::compare_region::CompareRegion;
 use aardvark_bio::data_types::coordinates::Coordinates;
+use aardvark_bio::data_types::loaded_variant::LoadedVariant;
 use aardvark_bio::data_types::phase_enums::PhasedZygosity;
 use aardvark_bio::data_types::variants::Variant;
 use aardvark_bio::waffle_solver::{solve_compare_region, CompareConfig, CompareConfigBuilder};
@@ -108,16 +109,25 @@ fn compare_case(
     query_variants: Vec<Variant>,
 ) -> CompareCase {
     let coordinates = Coordinates::new(CHROM.to_string(), 0, sequence.len() as u64);
-    let truth_zygosity = vec![PhasedZygosity::PhasedHet10; truth_variants.len()];
-    let query_zygosity = vec![PhasedZygosity::PhasedHet10; query_variants.len()];
+    let truth_variants = phased_hets(truth_variants);
+    let query_variants = phased_hets(query_variants);
     let problem = CompareRegion::new(
-        0, coordinates, truth_variants, truth_zygosity, query_variants, query_zygosity,
+        0, coordinates, truth_variants, query_variants,
     ).expect(label);
     CompareCase {
         label: label.to_string(),
         genome: load_genome(sequence),
         problem,
     }
+}
+
+/// Bundles each variant as a phased heterozygote on hap1.
+/// # Arguments
+/// * `variants` - variants to wrap
+fn phased_hets(variants: Vec<Variant>) -> Vec<LoadedVariant> {
+    variants.into_iter()
+        .map(|variant| LoadedVariant::new(variant, PhasedZygosity::PhasedHet10, None))
+        .collect()
 }
 
 /// SNV whose reference allele is the base at `position`.

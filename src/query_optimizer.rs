@@ -9,6 +9,7 @@ There may be some edge cases where this is not optimal for GT-based scoring.
 ## Example usage
 ```rust
 use aardvark_bio::data_types::coordinates::Coordinates;
+use aardvark_bio::data_types::loaded_variant::LoadedVariant;
 use aardvark_bio::data_types::phase_enums::PhasedZygosity;
 use aardvark_bio::data_types::variants::Variant;
 use aardvark_bio::query_optimizer::optimize_sequences;
@@ -21,25 +22,21 @@ let coordinates = Coordinates::new("chrom".to_string(), 0, reference.len() as u6
 let truth_seq1 = b"ACGTAAGTACGT"; // C->A SNV
 let truth_seq2 = b"ACGTAGGTACGT"; // C->G SNV
 
-// these are the corresponding truth variants and zygosities for the truth sequences
+// these are the corresponding truth variants for the truth sequences
 let shared_variants = [
-    Variant::new_snv(0, 5, b"C".to_vec(), b"A".to_vec()).unwrap(),
-    Variant::new_snv(0, 5, b"C".to_vec(), b"G".to_vec()).unwrap()
-];
-let truth_zygosity = [
-    PhasedZygosity::PhasedHet10,
-    PhasedZygosity::PhasedHet01,
+    LoadedVariant::new(Variant::new_snv(0, 5, b"C".to_vec(), b"A".to_vec()).unwrap(), PhasedZygosity::PhasedHet10, None),
+    LoadedVariant::new(Variant::new_snv(0, 5, b"C".to_vec(), b"G".to_vec()).unwrap(), PhasedZygosity::PhasedHet01, None)
 ];
 
 // in this example, the variants are identical, but the query zygosities are unphased
-let query_zygosity = [
-    PhasedZygosity::UnphasedHeterozygous,
-    PhasedZygosity::UnphasedHeterozygous,
+let query_variants = [
+    LoadedVariant::new(Variant::new_snv(0, 5, b"C".to_vec(), b"A".to_vec()).unwrap(), PhasedZygosity::UnphasedHeterozygous, None),
+    LoadedVariant::new(Variant::new_snv(0, 5, b"C".to_vec(), b"G".to_vec()).unwrap(), PhasedZygosity::UnphasedHeterozygous, None),
 ];
 
 // now run the optimizer
 let query_sequences = optimize_sequences(
-    reference, &coordinates, &shared_variants, &truth_zygosity, &shared_variants, &query_zygosity, 50
+    reference, &coordinates, &shared_variants, &query_variants, 50
 ).unwrap()[0].clone();
 
 // should be exact matches, and our phasing is resolved also
@@ -47,7 +44,7 @@ assert_eq!(query_sequences.ed1(), 0);
 assert_eq!(query_sequences.ed2(), 0);
 assert_eq!(query_sequences.query_seq1(), truth_seq1);
 assert_eq!(query_sequences.query_seq2(), truth_seq2);
-assert_eq!(query_sequences.query_zygosity(), &truth_zygosity);
+assert_eq!(query_sequences.query_zygosity(), &[PhasedZygosity::PhasedHet10, PhasedZygosity::PhasedHet01]);
 ```
 */
 
@@ -57,6 +54,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use crate::data_types::coordinates::Coordinates;
+use crate::data_types::loaded_variant::LoadedVariant;
 use crate::data_types::phase_enums::{Allele, PhasedZygosity};
 use crate::data_types::variants::Variant;
 use crate::dwfa::haplotype_dwfa::HaplotypeDWFA;
@@ -157,9 +155,7 @@ impl OptimizedHaplotypes {
 /// * `reference` - the full reference chromosome from coordinates.chrom
 /// * `coordinates` - the coordinates of the region we are comparing
 /// * `truth_variants` - the provided set of truth variants
-/// * `truth_zygosity` - the provided set of zygosities; assumed to all be in the same phase block
 /// * `query_variants` - the set of query variants
-/// * `query_zygosity` - the corresponding zygosity of each query variant, must be heterozygous or homozygous alternate
 /// * `max_branch_factor` - the maximum branch factor in the query optimizer; limits exponential blowup
 /// # Errors
 /// * if there are errors from DWFA extension or finalization
@@ -167,15 +163,13 @@ impl OptimizedHaplotypes {
 /// * if an unsupported zygosity is provided
 pub fn optimize_sequences(
     reference: &[u8], coordinates: &Coordinates,
-    truth_variants: &[Variant], truth_zygosity: &[PhasedZygosity],
-    query_variants: &[Variant], query_zygosity: &[PhasedZygosity],
+    truth_variants: &[LoadedVariant],
+    query_variants: &[LoadedVariant],
     max_branch_factor: usize,
 ) -> anyhow::Result<Vec<OptimizedHaplotypes>> {
     debug!("Starting sequence optimization...");
 
     // do some sanity checks
-    ensure!(truth_variants.len() == truth_zygosity.len(), "truth values must have equal length");
-    ensure!(query_variants.len() == query_zygosity.len(), "query values must have equal length");
     ensure!(max_branch_factor > 0, "max_branch_factor must be greater than 0");
 
     // first, figure out the order we are calculating variants in
@@ -256,11 +250,13 @@ pub fn optimize_sequences(
 
         // now get the relevant variant info depending on truth/query
         let (variant_index, is_truth) = all_variant_order[order_index];
-        let (current_variant, current_zyg) = if is_truth {
-            (&truth_variants[variant_index], truth_zygosity[variant_index])
+        let loaded = if is_truth { 
+            &truth_variants[variant_index]
         } else {
-            (&query_variants[variant_index], query_zygosity[variant_index])
+            &query_variants[variant_index]
         };
+        let current_variant = loaded.variant();
+        let current_zyg = loaded.zygosity();
 
         // get the sync point we can use, which is up to the start of the next variant
         let next_var_pos = if order_index == all_variant_order.len() - 1 {
@@ -268,7 +264,11 @@ pub fn optimize_sequences(
             coordinates.end() as usize
         } else {
             let (nvi, nt) = all_variant_order[order_index+1];
-            if nt { truth_variants[nvi].position() as usize } else { query_variants[nvi].position() as usize }
+            if nt {
+                truth_variants[nvi].variant().position() as usize
+            } else {
+                query_variants[nvi].variant().position() as usize
+            }
         };
         let sync_extension = Some(next_var_pos);
 
@@ -374,14 +374,18 @@ pub fn optimize_sequences(
 /// # Arguments
 /// * `truth_variants` - the pre-sorted set of truth variants
 /// * `query_variants` - the pre-sorted set of query variants
-pub fn order_variants(truth_variants: &[Variant], query_variants: &[Variant]) -> Vec<(usize, bool)> {
+pub fn order_variants(truth_variants: &[LoadedVariant], query_variants: &[LoadedVariant]) -> Vec<(usize, bool)> {
     // add the variants
     let mut ret: Vec<(usize, bool)> = Vec::<(usize, bool)>::with_capacity(truth_variants.len()+query_variants.len());
     ret.extend((0..truth_variants.len()).zip(std::iter::repeat(true)));
     ret.extend((0..query_variants.len()).zip(std::iter::repeat(false)));
 
     // sort them by positions
-    ret.sort_by_key(|&(i, is_truth)| if is_truth { truth_variants[i].position() } else { query_variants[i].position() });
+    ret.sort_by_key(|&(i, is_truth)| if is_truth {
+        truth_variants[i].variant().position()
+    } else {
+        query_variants[i].variant().position()
+    });
     ret
 }
 
@@ -408,10 +412,10 @@ fn convert_alleles_to_zygosity(alleles1: &[Allele], alleles2: &[Allele]) -> Vec<
 }
 
 /// Counts optional variants that were applied rather than excluded.
-fn included_optional_count(variants: &[Variant], alleles: &[Allele]) -> usize {
+fn included_optional_count(variants: &[LoadedVariant], alleles: &[Allele]) -> usize {
     variants.iter()
         .zip(alleles.iter())
-        .filter(|(variant, allele)| variant.is_optional() && **allele != Allele::Excluded)
+        .filter(|(loaded, allele)| loaded.variant().is_optional() && **allele != Allele::Excluded)
         .count()
 }
 
@@ -512,6 +516,17 @@ impl ComparisonNode {
 mod tests {
     use super::*;
 
+    /// Bundles a variant slice with the zygosity the test used to pass separately.
+    /// # Arguments
+    /// * `variants` - variants aligned with `zygosity`
+    /// * `zygosity` - one zygosity per variant
+    fn bundle(variants: &[Variant], zygosity: &[PhasedZygosity]) -> Vec<LoadedVariant> {
+        variants.iter().cloned().zip(zygosity.iter().copied())
+            .map(|(variant, zygosity)| LoadedVariant::new(variant, zygosity, None))
+            .collect()
+    }
+
+
     const MAX_BRANCH_FACTOR_TEST: usize = 50;
 
     #[test]
@@ -570,9 +585,7 @@ mod tests {
         ];
         
         // first, run a set of empty variants against truth, everything should be FP
-        let sequences = optimize_sequences(
-            reference, &coordinates, &truth_variants, &truth_zygosity, &query_variants, &query_zygosity, MAX_BRANCH_FACTOR_TEST
-        ).unwrap()[0].clone();
+        let sequences = optimize_sequences(reference, &coordinates, &bundle(&truth_variants, &truth_zygosity), &bundle(&query_variants, &query_zygosity), MAX_BRANCH_FACTOR_TEST).unwrap()[0].clone();
 
         assert_eq!(sequences.ed1(), 1);
         assert_eq!(sequences.ed2(), 1);
@@ -601,9 +614,7 @@ mod tests {
         let query_zygosity = [];
 
         // first, run a set of empty variants against truth, everything should be FP
-        let sequences = optimize_sequences(
-            reference, &coordinates, &truth_variants, &truth_zygosity, &query_variants, &query_zygosity, MAX_BRANCH_FACTOR_TEST
-        ).unwrap()[0].clone();
+        let sequences = optimize_sequences(reference, &coordinates, &bundle(&truth_variants, &truth_zygosity), &bundle(&query_variants, &query_zygosity), MAX_BRANCH_FACTOR_TEST).unwrap()[0].clone();
 
         assert_eq!(sequences.ed1(), 1);
         assert_eq!(sequences.ed2(), 1);
@@ -633,9 +644,7 @@ mod tests {
         ];
 
         // first, run a set of empty variants against truth, everything should be FP
-        let query_sequences = optimize_sequences(
-            reference, &coordinates, &shared_variants, &truth_zygosity, &shared_variants, &query_zygosity, MAX_BRANCH_FACTOR_TEST
-        ).unwrap()[0].clone();
+        let query_sequences = optimize_sequences(reference, &coordinates, &bundle(&shared_variants, &truth_zygosity), &bundle(&shared_variants, &query_zygosity), MAX_BRANCH_FACTOR_TEST).unwrap()[0].clone();
 
         // should be exact matches, and our phasing is resolved also
         assert_eq!(query_sequences.ed1(), 0);
@@ -664,9 +673,7 @@ mod tests {
         ];
 
         // first, run a set of empty variants against truth, everything should be FP
-        let query_sequences = optimize_sequences(
-            reference, &coordinates, &shared_variants, &truth_zygosity, &shared_variants, &query_zygosity, MAX_BRANCH_FACTOR_TEST
-        ).unwrap()[0].clone();
+        let query_sequences = optimize_sequences(reference, &coordinates, &bundle(&shared_variants, &truth_zygosity), &bundle(&shared_variants, &query_zygosity), MAX_BRANCH_FACTOR_TEST).unwrap()[0].clone();
 
         // should be exact matches, and our phasing is resolved also
         assert_eq!(query_sequences.ed1(), 0);
@@ -704,9 +711,7 @@ mod tests {
         let (reference, shorts, long) = split_deletion_fixture();
         let coordinates = Coordinates::new("chrom".to_string(), 0, reference.len() as u64);
         let zyg = vec![PhasedZygosity::HomozygousAlternate, PhasedZygosity::HomozygousAlternate];
-        let result = optimize_sequences(
-            &reference, &coordinates, &shorts, &zyg, &[long], &[PhasedZygosity::HomozygousAlternate], MAX_BRANCH_FACTOR_TEST
-        ).unwrap()[0].clone();
+        let result = optimize_sequences(&reference, &coordinates, &bundle(&shorts, &zyg), &bundle(&[long], &[PhasedZygosity::HomozygousAlternate]), MAX_BRANCH_FACTOR_TEST).unwrap()[0].clone();
         assert_eq!(result.ed1() + result.ed2(), 0);
         assert_eq!(result.query_zygosity(), &[PhasedZygosity::HomozygousAlternate]);
         assert_eq!(result.truth_zygosity(), &zyg);
@@ -719,9 +724,7 @@ mod tests {
         let (reference, shorts, long) = split_deletion_fixture();
         let coordinates = Coordinates::new("chrom".to_string(), 0, reference.len() as u64);
         let short_zyg = vec![PhasedZygosity::HomozygousAlternate, PhasedZygosity::HomozygousAlternate];
-        let result = optimize_sequences(
-            &reference, &coordinates, &[long], &[PhasedZygosity::HomozygousAlternate], &shorts, &short_zyg, MAX_BRANCH_FACTOR_TEST
-        ).unwrap()[0].clone();
+        let result = optimize_sequences(&reference, &coordinates, &bundle(&[long], &[PhasedZygosity::HomozygousAlternate]), &bundle(&shorts, &short_zyg), MAX_BRANCH_FACTOR_TEST).unwrap()[0].clone();
         assert_eq!(result.ed1() + result.ed2(), 0);
         assert_eq!(result.truth_zygosity(), &[PhasedZygosity::HomozygousAlternate]);
         assert_eq!(result.query_zygosity(), &short_zyg);
@@ -737,9 +740,7 @@ mod tests {
         alt.extend(std::iter::repeat_n(b'N', 80));
         let mut insertion = Variant::new_insertion(0, 0, b"A".to_vec(), alt).unwrap();
         insertion.set_optional();
-        let result = optimize_sequences(
-            reference, &coordinates, &[], &[], &[insertion], &[PhasedZygosity::HomozygousAlternate], MAX_BRANCH_FACTOR_TEST
-        ).unwrap()[0].clone();
+        let result = optimize_sequences(reference, &coordinates, &bundle(&[], &[]), &bundle(&[insertion], &[PhasedZygosity::HomozygousAlternate]), MAX_BRANCH_FACTOR_TEST).unwrap()[0].clone();
         assert_eq!(result.ed1() + result.ed2(), 0);
         assert_eq!(result.query_zygosity(), &[PhasedZygosity::Excluded]);
         assert_eq!(result.query_seq1(), reference);
@@ -753,9 +754,7 @@ mod tests {
         let mut alt = b"C".to_vec();
         alt.extend(std::iter::repeat_n(b'N', 10));
         let insertion = Variant::new_insertion(0, 1, b"C".to_vec(), alt).unwrap();
-        let result = optimize_sequences(
-            reference, &coordinates, &[], &[], &[insertion], &[PhasedZygosity::HomozygousAlternate], MAX_BRANCH_FACTOR_TEST
-        ).unwrap()[0].clone();
+        let result = optimize_sequences(reference, &coordinates, &bundle(&[], &[]), &bundle(&[insertion], &[PhasedZygosity::HomozygousAlternate]), MAX_BRANCH_FACTOR_TEST).unwrap()[0].clone();
         assert!(result.ed1() + result.ed2() > 0);
         assert_eq!(result.query_zygosity(), &[PhasedZygosity::HomozygousAlternate]);
     }
@@ -771,11 +770,16 @@ mod tests {
         partial.set_optional();
         assert_eq!(partial.alt_ed().unwrap(), 51);
 
+        let truth = bundle(&truth, &truth_zyg);
+        let query = bundle(&[partial], &[PhasedZygosity::HomozygousAlternate]);
+        let empty = bundle(&[], &[]);
         let with_optional = optimize_sequences(
-            &reference, &coordinates, &truth, &truth_zyg, &[partial], &[PhasedZygosity::HomozygousAlternate], MAX_BRANCH_FACTOR_TEST
+            &reference, &coordinates,
+            &truth, &query, MAX_BRANCH_FACTOR_TEST
         ).unwrap()[0].clone();
         let truth_only = optimize_sequences(
-            &reference, &coordinates, &truth, &truth_zyg, &[], &[], MAX_BRANCH_FACTOR_TEST
+            &reference, &coordinates,
+            &truth, &empty, MAX_BRANCH_FACTOR_TEST
         ).unwrap()[0].clone();
         assert_eq!(with_optional.query_zygosity(), &[PhasedZygosity::Excluded]);
         assert_eq!(with_optional.ed1(), truth_only.ed1());
@@ -791,12 +795,16 @@ mod tests {
         let mut truth = shorts;
         truth.push(snv);
         let truth_zyg = vec![PhasedZygosity::HomozygousAlternate; 3];
-
+        let truth = bundle(&truth, &truth_zyg);
+        let query = bundle(&[long], &[PhasedZygosity::HomozygousAlternate]);
+        let empty = bundle(&[], &[]);
         let with_optional = optimize_sequences(
-            &reference, &coordinates, &truth, &truth_zyg, &[long], &[PhasedZygosity::HomozygousAlternate], MAX_BRANCH_FACTOR_TEST
+            &reference, &coordinates,
+            &truth, &query, MAX_BRANCH_FACTOR_TEST
         ).unwrap()[0].clone();
         let truth_only = optimize_sequences(
-            &reference, &coordinates, &truth, &truth_zyg, &[], &[], MAX_BRANCH_FACTOR_TEST
+            &reference, &coordinates,
+            &truth, &empty, MAX_BRANCH_FACTOR_TEST
         ).unwrap()[0].clone();
 
         assert_eq!(with_optional.query_zygosity(), &[PhasedZygosity::HomozygousAlternate]);

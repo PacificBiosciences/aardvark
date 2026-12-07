@@ -4,6 +4,7 @@ use indexmap::IndexMap;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs::File;
+use std::io::Write;
 use std::path::Path;
 
 use crate::data_types::compare_benchmark::CompareBenchmark;
@@ -11,6 +12,7 @@ use crate::data_types::grouped_metrics::{GroupMetrics, GroupTypeMetrics, Metrics
 use crate::data_types::summary_metrics::{SummaryGtMetrics, SummaryMetrics};
 use crate::data_types::variants::VariantType;
 use crate::parsing::stratifications::Stratifications;
+use crate::writers::shared_header::create_generic_header;
 
 /// This is a wrapper for writing out summary stats to a file
 #[derive(Default)]
@@ -169,9 +171,17 @@ impl SummaryWriter {
         // modify the delimiter to "," if it ends with .csv
         let is_csv: bool = filename.extension().unwrap_or_default() == "csv";
         let delimiter: u8 = if is_csv { b',' } else { b'\t' };
+
+        // create a base writer and add the shared header
+        let mut base_writer = File::create(filename)?;
+        base_writer.write_all(create_generic_header().as_bytes())?;
+        base_writer.write_all(b"\n")?;
+        base_writer.flush()?;
+
+        // create the CSV writer
         let mut csv_writer: csv::Writer<File> = csv::WriterBuilder::new()
             .delimiter(delimiter)
-            .from_path(filename)?;
+            .from_writer(base_writer);
 
         // joint indel sub-categories
         let joint_indel_label = "JointIndel".to_string();
@@ -392,4 +402,25 @@ fn write_gt_category(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The compare summary starts with the shared version, datetime, and command header rows, then the column names.
+    #[test]
+    fn test_summary_starts_with_shared_header() {
+        let path = std::env::temp_dir().join(format!("compare_summary_header_{}.tsv", std::process::id()));
+        let mut writer = SummaryWriter::new("test".to_string(), vec![MetricsType::Genotype], None);
+        writer.write_summary(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        let mut lines = text.lines();
+        assert!(lines.next().unwrap().starts_with("##aardvark_version="));
+        assert!(lines.next().unwrap().starts_with("##datetime="));
+        assert!(lines.next().unwrap().starts_with("##command="));
+        assert!(lines.next().unwrap().starts_with("compare_label\tcomparison\t"));
+    }
 }

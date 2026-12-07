@@ -2,11 +2,13 @@
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs::File;
+use std::io::Write;
 use std::path::Path;
 
 use crate::data_types::merge_benchmark::{MergeBenchmark, MergeClassification};
 use crate::data_types::multi_region::MultiRegion;
 use crate::data_types::variants::VariantType;
+use crate::writers::shared_header::create_generic_header;
 
 /// we want a key that is (merge reason, variant type, vcf index)
 type LookupKey = (MergeClassification, VariantType, usize);
@@ -71,7 +73,7 @@ impl MergeSummaryWriter {
         for (i, variants) in region.variants().iter().enumerate() {
             let is_passing = passing_indices.contains(&i);
             for v in variants.iter() {
-                let k = (merge_classification.clone(), v.variant_type(), i);
+                let k = (merge_classification.clone(), v.variant().variant_type(), i);
                 let entry = self.pass_fail_counts.entry(k).or_default();
                 if is_passing {
                     entry.0 += 1;
@@ -90,9 +92,17 @@ impl MergeSummaryWriter {
         // modify the delimiter to "," if it ends with .csv
         let is_csv: bool = filename.extension().unwrap_or_default() == "csv";
         let delimiter: u8 = if is_csv { b',' } else { b'\t' };
+
+        // create a base writer and add the shared header
+        let mut base_writer = File::create(filename)?;
+        base_writer.write_all(create_generic_header().as_bytes())?;
+        base_writer.write_all(b"\n")?;
+        base_writer.flush()?;
+
+        // create the CSV writer
         let mut csv_writer: csv::Writer<File> = csv::WriterBuilder::new()
             .delimiter(delimiter)
-            .from_path(filename)?;
+            .from_writer(base_writer);
 
         // go through each entry in order and output the results
         for ((merge_class, variant_type, vcf_index), (pass_count, fail_count)) in self.pass_fail_counts.iter() {
@@ -108,5 +118,25 @@ impl MergeSummaryWriter {
         // save everything
         csv_writer.flush()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The merge summary starts with the shared version, datetime, and command header rows.
+    #[test]
+    fn test_summary_starts_with_shared_header() {
+        let path = std::env::temp_dir().join(format!("merge_summary_header_{}.tsv", std::process::id()));
+        let mut writer = MergeSummaryWriter::default();
+        writer.write_summary(&path, &Vec::<String>::new()).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        let mut lines = text.lines();
+        assert!(lines.next().unwrap().starts_with("##aardvark_version="));
+        assert!(lines.next().unwrap().starts_with("##datetime="));
+        assert!(lines.next().unwrap().starts_with("##command="));
     }
 }
