@@ -1,4 +1,6 @@
 
+use anyhow::Context;
+use indexmap::IndexMap;
 use indicatif::{ParallelProgressIterator, ProgressBar, ProgressIterator};
 use log::{LevelFilter, debug, error, info, warn};
 use rayon::prelude::*;
@@ -9,19 +11,25 @@ use std::time::Instant;
 use aardvark_bio::cli::compare::{CompareSettings, check_compare_settings};
 use aardvark_bio::cli::core::{Commands, get_cli};
 use aardvark_bio::cli::merge::{MergeSettings, check_merge_settings};
+use aardvark_bio::cli::phase_compare::{PhaseCompareSettings, check_phase_compare_settings};
 use aardvark_bio::data_types::compare_benchmark::CompareBenchmark;
 use aardvark_bio::data_types::compare_region::CompareRegion;
 use aardvark_bio::data_types::grouped_metrics::MetricsType;
 use aardvark_bio::data_types::merge_benchmark::MergeBenchmark;
 use aardvark_bio::data_types::multi_region::MultiRegion;
 use aardvark_bio::merge_solver::{MergeConfigBuilder, solve_merge_region};
+use aardvark_bio::parsing::vcf_block_stats::VcfBlockStats;
 use aardvark_bio::parsing::region_generation::RegionIterator;
 use aardvark_bio::parsing::stratifications::Stratifications;
+use aardvark_bio::phase_solver::{PhaseScore, collapse_regions_by_chromosome, score_phase_region};
 use aardvark_bio::util::json_io::save_json;
 use aardvark_bio::util::progress_bar::{get_basepair_progress_style, get_progress_style};
 use aardvark_bio::waffle_solver::{solve_compare_region, CompareConfigBuilder};
 use aardvark_bio::writers::compare_parallel::write_compare_outputs;
 use aardvark_bio::writers::merge_summary::MergeSummaryWriter;
+use aardvark_bio::writers::phase_stats::PhaseStatsWriter;
+use aardvark_bio::writers::phase_summary::PhaseSummaryWriter;
+use aardvark_bio::writers::phase_switches::write_switches;
 use aardvark_bio::writers::region_sequence::RegionSequenceWriter;
 use aardvark_bio::writers::region_summary::RegionSummaryWriter;
 use aardvark_bio::writers::summary::SummaryWriter;
@@ -592,6 +600,198 @@ fn run_merge(settings: MergeSettings) {
     info!("Merge completed in {} seconds.", start_time.elapsed().as_secs_f64());
 }
 
+fn run_phase_compare(settings: PhaseCompareSettings) {
+    // start the timer
+    let start_time = Instant::now();
+
+    // set up logging before we check the other settings
+    let filter_level: LevelFilter = match settings.verbosity {
+        0 => LevelFilter::Info,
+        1 => LevelFilter::Debug,
+        _ => LevelFilter::Trace
+    };
+    env_logger::builder()
+        .format_timestamp_millis()
+        .filter_level(filter_level)
+        .init();
+
+    let settings = match check_phase_compare_settings(settings) {
+        Ok(s) => s,
+        Err(e) => {
+            error!("Error while verifying settings: {e:#}");
+            std::process::exit(exitcode::CONFIG);
+        }
+    };
+
+    // set up the number of threads for rayon
+    match rayon::ThreadPoolBuilder::new().num_threads(settings.threads).build_global() {
+        Ok(()) => {},
+        Err(e) => {
+            error!("Error while building thread pool: {e}");
+            std::process::exit(exitcode::OSERR);
+        }
+    };
+
+    info!("Creating output folder at {:?}...", settings.output_folder);
+    match std::fs::create_dir_all(&settings.output_folder) {
+        Ok(()) => {},
+        Err(e) => {
+            error!("Error while creating output folder: {e}");
+            std::process::exit(exitcode::IOERR);
+        }
+    }
+
+    // create a debug folder if specified, files might get created in sub-routines
+    if let Some(debug_folder) = settings.debug_folder.as_ref() {
+        info!("Creating debug folder at {debug_folder:?}...");
+        match std::fs::create_dir_all(debug_folder) {
+            Ok(()) => {},
+            Err(e) => {
+                error!("Error while creating debug folder: {e}");
+                std::process::exit(exitcode::IOERR);
+            }
+        }
+
+        let cli_json = debug_folder.join("cli_settings.json");
+        info!("Saving CLI options to {cli_json:?}...");
+        if let Err(e) = save_json(&settings, &cli_json) {
+            error!("Error while saving CLI options: {e}");
+            std::process::exit(exitcode::IOERR);
+        }
+    }
+
+    info!("Loading query phase blocks...");
+    let vcf_block_stats = match VcfBlockStats::load_vcf(
+        &settings.query_vcf_filename,
+        &settings.query_sample,
+        !settings.disable_variant_trimming,
+    ) {
+        Ok(load) => load,
+        Err(e) => {
+            error!("Error while loading query phase blocks: {e:#}");
+            std::process::exit(exitcode::IOERR);
+        }
+    };
+
+    info!("Generating regions to compare...");
+    let mut region_iter = match RegionIterator::new_phase_compare_iterator(
+        &settings.truth_vcf_filename,
+        &settings.truth_sample,
+        &settings.query_vcf_filename,
+        &settings.query_sample,
+        &settings.regions,
+        !settings.disable_variant_trimming,
+    ) {
+        Ok(ri) => ri,
+        Err(e) => {
+            error!("Error while building region iterator: {e:#}");
+            std::process::exit(exitcode::IOERR);
+        }
+    };
+
+    if settings.threads > 1 {
+        // we have parallelization, let's pre-load our variant for max efficiency
+        info!("Pre-loading all variants...");
+        if let Err(e) = region_iter.preload_all_variants() {
+            error!("Error while loading all variants into memory: {e:#}");
+            std::process::exit(exitcode::IOERR);
+        }
+    }
+
+    // first collect all the regions, one per BED interval; this is currently single-threaded
+    let all_regions: Vec<MultiRegion> = match region_iter.by_ref().collect() {
+        Ok(region_vec) => region_vec,
+        Err(e) => {
+            error!("Error while building regions: {e:#}");
+            std::process::exit(exitcode::IOERR);
+        }
+    };
+    info!("Region generation complete.");
+
+    // each region is scored on its own, but with --span-bed-gaps the regions of a chromosome are one region so pairs can cross the gaps
+    let scored_regions = if settings.span_bed_gaps {
+        match collapse_regions_by_chromosome(all_regions) {
+            Ok(regions) => regions,
+            Err(e) => {
+                error!("Error while combining regions: {e:#}");
+                std::process::exit(exitcode::SOFTWARE);
+            }
+        }
+    } else {
+        all_regions
+    };
+
+    // run each region in parallel
+    info!("Scoring phase relationships...");
+    let max_window_length = settings.max_window_length;
+    let results: Result<Vec<(String, PhaseScore)>, anyhow::Error> = scored_regions.into_par_iter()
+        .progress_with_style(get_progress_style())
+        .map(|mut region| {
+            let chromosome = region.coordinates().chrom().to_string();
+            let score = score_phase_region(&mut region, max_window_length)
+                .with_context(|| format!("Error while scoring {}", region.coordinates()))?;
+            Ok((chromosome, score))
+        })
+        .collect();
+
+    // collect the results and handle any errors
+    let results = match results {
+        Ok(results) => results,
+        Err(e) => {
+            error!("Error while scoring regions: {e:#}");
+            std::process::exit(exitcode::SOFTWARE);
+        }
+    };
+
+    // scored units are already in BED order; a chromosome with no scored variants is omitted
+    let mut totals: IndexMap<String, PhaseScore> = IndexMap::new();
+    for (chromosome, score) in results {
+        *totals.entry(chromosome).or_default() += score;
+    }
+
+    // write the per-chromosome totals and the ALL row
+    let writer = PhaseSummaryWriter::new(settings.compare_label.clone());
+    let summary_fn = settings.output_folder.join("phase_summary.tsv");
+    info!("Saving phase summary to {summary_fn:?}...");
+    if let Err(e) = writer.write(&totals, &summary_fn) {
+        error!("Error while saving phase summary: {e:#}");
+        std::process::exit(exitcode::IOERR);
+    }
+
+    // switch events split the query blocks for NGC50, and the debug table writes the same list
+    let events: Vec<_> = totals.values()
+        .flat_map(|score| score.switches().events().iter().cloned())
+        .collect();
+
+    // save the phase statistics
+    let stats_fn = settings.output_folder.join("phase_stats.tsv");
+    info!("Saving phase statistics to {stats_fn:?}...");
+    let stats_writer = PhaseStatsWriter::new(settings.compare_label.clone());
+    if let Err(e) = stats_writer.write(&vcf_block_stats, &events, &stats_fn) {
+        error!("Error while saving phase statistics: {e:#}");
+        std::process::exit(exitcode::IOERR);
+    }
+
+    // variant accounting and each state change are written only when a debug folder was requested
+    if let Some(debug_folder) = settings.debug_folder.as_ref() {
+        let extended_fn = debug_folder.join("phase_summary_extended.tsv");
+        info!("Saving extended phase summary to {extended_fn:?}...");
+        if let Err(e) = writer.write_extended(&totals, &extended_fn) {
+            error!("Error while saving extended phase summary: {e:#}");
+            std::process::exit(exitcode::IOERR);
+        }
+
+        let switches_fn = debug_folder.join("switches.tsv");
+        info!("Saving switch events to {switches_fn:?}...");
+        if let Err(e) = write_switches(&events, &switches_fn) {
+            error!("Error while saving switch events: {e:#}");
+            std::process::exit(exitcode::IOERR);
+        }
+    }
+
+    info!("Phase comparison completed in {} seconds.", start_time.elapsed().as_secs_f64());
+}
+
 fn main() {
     let cli = get_cli();
     match cli.command {
@@ -600,6 +800,9 @@ fn main() {
         },
         Commands::Merge(settings) => {
             run_merge(*settings);
+        },
+        Commands::PhaseCompare(settings) => {
+            run_phase_compare(*settings);
         }
     }
 

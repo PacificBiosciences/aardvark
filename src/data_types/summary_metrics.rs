@@ -17,6 +17,13 @@ pub struct SummaryMetrics {
 impl AddAssign for SummaryMetrics {
     // Enables += with stats
     fn add_assign(&mut self, rhs: Self) {
+        self.add_assign(&rhs);
+    }
+}
+
+impl AddAssign<&Self> for SummaryMetrics {
+    // Enables += with stats
+    fn add_assign(&mut self, rhs: &Self) {
         self.truth_tp += rhs.truth_tp;
         self.truth_fn += rhs.truth_fn;
         self.query_tp += rhs.query_tp;
@@ -67,7 +74,12 @@ impl SummaryMetrics {
     /// Calculates F1 score if possible
     pub fn f1(&self) -> Option<f64> {
         if let (Some(recall), Some(precision)) = (self.recall(), self.precision()) {
-            Some(2.0 * recall * precision / (recall + precision))
+            let denom = recall + precision;
+            if denom > 0.0 {
+                Some(2.0 * recall * precision / denom)
+            } else {
+                Some(0.0)
+            }
         } else {
             None
         }
@@ -94,7 +106,14 @@ pub struct SummaryGtMetrics {
 impl AddAssign for SummaryGtMetrics {
     // Enables += with stats
     fn add_assign(&mut self, rhs: Self) {
-        self.summary_metrics += rhs.summary_metrics;
+        self.add_assign(&rhs);
+    }
+}
+
+impl AddAssign<&Self> for SummaryGtMetrics {
+    // Enables += with stats
+    fn add_assign(&mut self, rhs: &Self) {
+        self.summary_metrics += &rhs.summary_metrics;
         self.truth_fn_gt += rhs.truth_fn_gt;
         self.query_fp_gt += rhs.query_fp_gt;
     }

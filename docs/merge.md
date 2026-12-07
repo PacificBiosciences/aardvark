@@ -82,6 +82,7 @@ chr1	120705	.	T	C	.	.	SOURCES=pb,ilmn,ont;MR=identical	GT:RI	1/1:7
 ## Merge summary file
 The merge summary file contains statistics on how many variants from each VCF file were included or excluded.
 The outputs are grouped by the merge reason, variant type, and VCF.
+The file starts with `##key=value` header rows for `aardvark_version`, `datetime`, and `command`, followed by the column names and data rows.
 
 ### Fields
 * `merge_reason` - The merge reason assigned to the collection of variants. The label here will match the `MR` tag from the VCF files, but may have additional index information provided for clarity. For example, the `majority_0_2` label indicates variants the variants from input 0 and input 2 were in agreement and are thus "passing", but that input 1 had a different set of variants that were instead "failed".

@@ -2,10 +2,12 @@
 use noodles::bgzf;
 use serde::Serialize;
 use std::fs::File;
+use std::io::Write;
 use std::path::Path;
 
 use crate::data_types::compare_benchmark::CompareBenchmark;
 use crate::data_types::compare_region::CompareRegion;
+use crate::writers::shared_header::create_generic_header;
 
 /// This is a wrapper for writing out summary stats to a file
 pub struct RegionSequenceWriter {
@@ -88,7 +90,12 @@ impl RegionSequenceWriter {
     pub fn new(filename: &Path, threads: usize) -> anyhow::Result<Self> {
         let delimiter: u8 = b'\t';
         let w_threads = std::num::NonZeroUsize::new(threads.clamp(1, 32)).unwrap();
-        let gzip_writer = bgzf::io::MultithreadedWriter::with_worker_count(w_threads, File::create(filename)?);
+        let mut gzip_writer = bgzf::io::MultithreadedWriter::with_worker_count(w_threads, File::create(filename)?);
+
+        // add the shared header before the CSV writer starts
+        gzip_writer.write_all(create_generic_header().as_bytes())?;
+        gzip_writer.write_all(b"\n")?;
+
         let csv_writer= csv::WriterBuilder::new()
             .delimiter(delimiter)
             .from_writer(gzip_writer);
@@ -126,8 +133,8 @@ mod tests {
         let region = CompareRegion::new(
             7,
             Coordinates::new("chr1".to_string(), 10, 20),
-            vec![], vec![],
-            vec![], vec![],
+            vec![],
+            vec![]
         ).unwrap();
         let mut benchmark = CompareBenchmark::new(7, 0, 0);
         benchmark.add_sequence_bundle(SequenceBundle::new(

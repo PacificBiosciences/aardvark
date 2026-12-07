@@ -2,8 +2,7 @@
 use anyhow::ensure;
 
 use crate::data_types::coordinates::Coordinates;
-use crate::data_types::variants::Variant;
-use crate::data_types::phase_enums::PhasedZygosity;
+use crate::data_types::loaded_variant::LoadedVariant;
 
 /// Data structure with a generic number of input VCF files that variants can get pulled from
 #[derive(Debug)]
@@ -12,10 +11,8 @@ pub struct MultiRegion {
     region_id: u64,
     /// The full region we are comparing
     coordinates: Coordinates,
-    /// List of variants, one per input
-    variants: Vec<Vec<Variant>>,
-    /// List of zygosity, one per input and same length as corresponding entry in `variants`
-    zygosity: Vec<Vec<PhasedZygosity>>,
+    /// Loaded variants, one list per input
+    variants: Vec<Vec<LoadedVariant>>,
 }
 
 impl MultiRegion {
@@ -23,40 +20,32 @@ impl MultiRegion {
     /// # Arguments
     /// * `region_id` - unique ID for the region
     /// * `coordinates` - coordinates for the full region getting compared
-    /// * `variants` - variants in each set
-    /// * `zygosity` - the zygosity of the variants in each set
+    /// * `variants` - loaded variants in each set
     /// # Errors
-    /// * if the number of entries in `variants` and `zygosity` is different
-    /// * if within an entry, the length of variants and zygosity are different
     /// * if any variants are multi-allelic
     pub fn new(
         region_id: u64, coordinates: Coordinates,
-        variants: Vec<Vec<Variant>>, zygosity: Vec<Vec<PhasedZygosity>>
+        variants: Vec<Vec<LoadedVariant>>
     ) -> anyhow::Result<Self> {
-        ensure!(variants.len() == zygosity.len(), "Number of entries in variants and zygosity must be equal");
-
-        // verify equal lengths of inputs
-        for (i, (v, z)) in variants.iter().zip(zygosity.iter()).enumerate() {
-            ensure!(v.len() == z.len(), "Number of truth variants and zygosities are not equal for input {i}");
-
-            // verify no multi-ALT inputs
+        // verify no multi-ALT inputs
+        for (i, input) in variants.iter().enumerate() {
             ensure!(
-                v.iter().all(|v| v.convert_index(0) == 0),
+                input.iter().all(|loaded| loaded.variant().convert_index(0) == 0),
                 "Unsupported multi-alt variant detected in input {i}"
             );
         }
 
         Ok(Self {
             region_id, coordinates,
-            variants, zygosity
+            variants
         })
     }
 
     /// Consumes the region and returns its owned fields.
     /// # Returns
-    /// The region id, coordinates, per-sample variants, and per-sample zygosity.
-    pub fn into_parts(self) -> (u64, Coordinates, Vec<Vec<Variant>>, Vec<Vec<PhasedZygosity>>) {
-        (self.region_id, self.coordinates, self.variants, self.zygosity)
+    /// The region id, coordinates, and per-sample loaded variants.
+    pub fn into_parts(self) -> (u64, Coordinates, Vec<Vec<LoadedVariant>>) {
+        (self.region_id, self.coordinates, self.variants)
     }
 
     // various getters
@@ -68,11 +57,11 @@ impl MultiRegion {
         &self.coordinates
     }
 
-    pub fn variants(&self) -> &[Vec<Variant>] {
+    pub fn variants(&self) -> &[Vec<LoadedVariant>] {
         &self.variants
     }
 
-    pub fn zygosity(&self) -> &[Vec<PhasedZygosity>] {
-        &self.zygosity
+    pub fn variants_mut(&mut self) -> &mut [Vec<LoadedVariant>] {
+        &mut self.variants
     }
 }

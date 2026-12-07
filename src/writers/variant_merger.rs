@@ -203,7 +203,6 @@ impl VariantMerger {
         let region_id = region.region_id();
         let chrom = region.coordinates().chrom();
         let variants = &region.variants()[source];
-        let zygosity = &region.zygosity()[source];
 
         if !self.prelabels.contains_key(merge_classification) {
             // we need to construct a new label
@@ -228,7 +227,9 @@ impl VariantMerger {
         let merge_reason = merge_classification.simplify();
         let merge_reason = record_buf::info::field::Value::from(merge_reason);
 
-        for (variant, &zygosity) in variants.iter().zip(zygosity.iter()) {
+        for loaded in variants.iter() {
+            let variant = loaded.variant();
+            let zygosity = loaded.zygosity();
             if zygosity == PhasedZygosity::Excluded {
                 continue;
             }

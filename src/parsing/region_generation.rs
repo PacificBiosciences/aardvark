@@ -14,17 +14,30 @@ use std::path::{Path, PathBuf};
 use rayon::prelude::*;
 
 use crate::data_types::coordinates::Coordinates;
+use crate::data_types::loaded_variant::LoadedVariant;
 use crate::data_types::multi_region::MultiRegion;
 use crate::data_types::phase_enums::PhasedZygosity;
 use crate::data_types::variants::{Variant, VariantType};
 use crate::parsing::noodles_helper::LoadedBed;
 use crate::util::progress_bar::get_progress_style;
 
+/// Key for per-chromosome data from one input, `(vcf_index, chrom_index)`.
 type VcfChromKey = (usize, usize);
 
 /// Longest REF or ALT sequence that is loaded.
 /// Alleles longer than this are ignored, and `--hard-max-variant-length` cannot exceed it.
 pub const MAX_ALLELE_LENGTH: usize = 1_000_000;
+
+/// Which command the region iterator was built for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum IteratorType {
+    /// Pairwise truth-versus-query comparison.
+    Compare,
+    /// Multi-sample merge.
+    Merge,
+    /// Pairwise phase comparison.
+    PhaseCompare,
+}
 
 pub struct RegionIterator {
     /// Tracks the next block index
@@ -43,15 +56,17 @@ pub struct RegionIterator {
     flank_size: usize,
     /// Allows variants to get trimmed, removing extra bases from REF/ALT
     enable_trimming: bool,
+    /// If true, each BED interval is one region instead of being split into clusters of nearby variants
+    region_per_interval: bool,
     /// When set, (soft_max, hard_max) event-length thresholds. Alleles above hard_max are dropped.
     /// Alleles between soft_max and hard_max are optional.
     variant_length_band: Option<(usize, usize)>,
     /// Tracks the chromosome lengths
     chrom_lengths: HashMap<String, usize>,
-    /// If true, changes output messages slightly
-    is_compare_iterator: bool,
+    /// Which command built this iterator
+    iterator_type: IteratorType,
     /// Lookup from (vcf_index, chrom_index) to the list of variants with phases
-    preloaded_variants: Option<BTreeMap<VcfChromKey, Vec<(Variant, PhasedZygosity)>>>
+    preloaded_variants: Option<BTreeMap<VcfChromKey, Vec<LoadedVariant>>>
 }
 
 impl RegionIterator {
@@ -117,9 +132,10 @@ impl RegionIterator {
             region_queue: Default::default(),
             flank_size,
             enable_trimming,
+            region_per_interval: false,
             variant_length_band,
             chrom_lengths,
-            is_compare_iterator: true,
+            iterator_type: IteratorType::Compare,
             preloaded_variants: None
         })
     }
@@ -187,9 +203,80 @@ impl RegionIterator {
             region_queue: Default::default(),
             flank_size,
             enable_trimming,
+            region_per_interval: false,
             variant_length_band: None,
             chrom_lengths,
-            is_compare_iterator: false,
+            iterator_type: IteratorType::Merge,
+            preloaded_variants: None
+        })
+    }
+
+    /// Creates a region iterator for phase-compare.
+    /// This uses the same loader as compare and does not need a reference genome.
+    /// Chromosome names come from the regions BED, which is also the preload span.
+    /// Overlapping BED intervals are collapsed, and each remaining interval is one region with phase sets attached.
+    /// # Arguments
+    /// * `truth_vcf_fn` - filepath for the truth VCF, multiple formats supported
+    /// * `truth_sample` - sample name to read from in the truth VCF
+    /// * `query_vcf_fn` - filepath for the query VCF, multiple formats supported
+    /// * `query_sample` - sample name to read from in the query VCF
+    /// * `confidence_regions` - filepath for the confidence region BED file
+    /// * `enable_trimming` - allows variants to get trimmed, removing extra bases from REF/ALT
+    pub fn new_phase_compare_iterator(
+        truth_vcf_fn: &Path,
+        truth_sample: &str,
+        query_vcf_fn: &Path,
+        query_sample: &str,
+        confidence_regions: &Path,
+        enable_trimming: bool,
+    ) -> anyhow::Result<Self> {
+        // Open the VCF files
+        let mut truth_vcf_reader = VcfBuilder::default()
+            .build_from_path(truth_vcf_fn)
+            .with_context(|| format!("Error while opening {truth_vcf_fn:?} (or associated index):"))?;
+        let mut query_vcf_reader = VcfBuilder::default()
+            .build_from_path(query_vcf_fn)
+            .with_context(|| format!("Error while opening {query_vcf_fn:?} (or associated index):"))?;
+
+        // get the headers also
+        let truth_vcf_header = truth_vcf_reader.read_header()
+            .with_context(|| format!("Error while reading header of {truth_vcf_fn:?}:"))?;
+        let query_vcf_header = query_vcf_reader.read_header()
+            .with_context(|| format!("Error while reading header of {query_vcf_fn:?}:"))?;
+
+        // make sure the provided sample names are in the VCF files
+        let truth_index = truth_vcf_header.sample_names().get_index_of(truth_sample)
+            .ok_or(anyhow!("Sample name {truth_sample:?} was not found in {truth_vcf_fn:?}"))?;
+        let query_index = query_vcf_header.sample_names().get_index_of(query_sample)
+            .ok_or(anyhow!("Sample name {query_sample:?} was not found in {query_vcf_fn:?}"))?;
+
+        let mut hc_bed_regions = LoadedBed::preload_bed_file(confidence_regions)?;
+
+        // regions are scored independently, so there cannot be any ambiguity about which one owns a variant
+        hc_bed_regions.collapse_overlapping_intervals();
+
+        // preload only checks that each BED chromosome is known; phase-compare has no reference lengths
+        let mut chrom_lengths = HashMap::new();
+        let mut chrom_index = 0;
+        while let Some((chrom, _)) = hc_bed_regions.get_index(chrom_index) {
+            chrom_lengths.insert(chrom.clone(), usize::MAX);
+            chrom_index += 1;
+        }
+
+        // everything opened fine at least
+        Ok(Self {
+            next_region_id: 0,
+            vcf_paths: vec![truth_vcf_fn.to_path_buf(), query_vcf_fn.to_path_buf()],
+            vcf_sample_index: vec![truth_index, query_index],
+            chrom_index: 0, // start with w/e the first chromosome is
+            hc_bed_regions,
+            region_queue: Default::default(),
+            flank_size: 1,
+            enable_trimming,
+            region_per_interval: true,
+            variant_length_band: None,
+            chrom_lengths,
+            iterator_type: IteratorType::PhaseCompare,
             preloaded_variants: None
         })
     }
@@ -290,6 +377,9 @@ impl Iterator for RegionIterator {
                     return Some(Err(anyhow!("Chromosome {chrom} was not found in reference genome")));
                 }
             };
+
+            // get the current chromosome index for use now; immediately increment it for the next loop
+            let curr_chrom_index = self.chrom_index;
             self.chrom_index += 1;
 
             let num_input_vcfs = self.vcf_paths.len();
@@ -306,14 +396,13 @@ impl Iterator for RegionIterator {
                 span
             );
 
-            let joint_results: Vec<(usize, Vec<(Variant, PhasedZygosity)>)> = if let Some(preloaded_variants) = self.preloaded_variants.as_mut() {
+            let joint_results: Vec<(usize, Vec<LoadedVariant>)> = if let Some(preloaded_variants) = self.preloaded_variants.as_mut() {
                 // we have pre-loaded variants, pop them off of our preloaded Map and into this Vec for sorting
                 debug!("Collecting pre-loaded variants in {full_chrom_region}...");
                 let mut jr = vec![];
-                let chrom_index = self.chrom_index - 1; // already incremented above, so decrement here
                 for vcf_index in 0..self.vcf_paths.len() {
                     jr.push(
-                        (vcf_index, preloaded_variants.remove(&(vcf_index, chrom_index)).unwrap())
+                        (vcf_index, preloaded_variants.remove(&(vcf_index, curr_chrom_index)).unwrap())
                     );
                 }
                 jr
@@ -355,43 +444,45 @@ impl Iterator for RegionIterator {
             };
 
             // variants were returned with an associated index, we want to push that onto each variant for sorting
-            let mut joint_vec: Vec<(usize, Variant, PhasedZygosity)> = vec![];
+            let mut joint_vec: Vec<(usize, LoadedVariant)> = vec![];
             for (i, pvariants) in joint_results.into_iter() {
                 // output the number of variants found while we go
-                if self.is_compare_iterator {
-                    if i == 0 {
-                        info!("Loaded {} truth variants on {chrom}.", pvariants.len());
-                    } else {
-                        info!("Loaded {} query variants on {chrom}.", pvariants.len());
-                    }
-                } else {
-                    info!("Loaded {} variants from input #{i} on {chrom}.", pvariants.len());
+                match self.iterator_type {
+                    IteratorType::Compare | IteratorType::PhaseCompare => {
+                        if i == 0 {
+                            info!("Loaded {} truth variants on {chrom}.", pvariants.len());
+                        } else {
+                            info!("Loaded {} query variants on {chrom}.", pvariants.len());
+                        }
+                    },
+                    IteratorType::Merge => {
+                        info!("Loaded {} variants from input #{i} on {chrom}.", pvariants.len());
+                    },
                 }
 
-                // extend our joint loop with the vcf index + variant + zygosity
+                // extend our joint loop with the vcf index and the loaded variant
                 joint_vec.extend(
                     pvariants.into_iter()
-                        .map(|(v, p)| (i, v, p))
+                        .map(|loaded| (i, loaded))
                 );
             }
 
             // ...which we sort by position
-            joint_vec.sort_by_key(|(_b, v, _p)| v.position());
+            joint_vec.sort_by_key(|(_b, loaded)| loaded.variant().position());
 
             // ... and then convert into groups of variants for problem solving
             // convert to deque and iterate
-            let mut joint_deque: VecDeque<(usize, Variant, PhasedZygosity)> = joint_vec.into();
+            let mut joint_deque: VecDeque<(usize, LoadedVariant)> = joint_vec.into();
             for interval in intervals.iter() {
                 // TODO: this tracking seems a little messy to me, but I'm not sure we can do it better
                 //       maybe we push it into logic inside CompareRegion, something similar to a builder; not sure that's any better
                 let mut variants = vec![vec![]; num_input_vcfs];
-                let mut zygosities = vec![vec![]; num_input_vcfs];
                 let mut window_start = None;
                 let mut window_end = None;
 
                 // iterate until we clear out the deque
-                while let Some((vcf_index, variant, zygosity)) = joint_deque.pop_front() {
-                    match get_variant_containment(interval, &variant) {
+                while let Some((vcf_index, loaded)) = joint_deque.pop_front() {
+                    match get_variant_containment(interval, loaded.variant()) {
                         Containment::Before => {
                             // this variant is BEFORE, so just skip it
                             // no-op
@@ -399,14 +490,14 @@ impl Iterator for RegionIterator {
                         Containment::Contained => {
                             // contained, add it to this tracking set
                             // check if the position of this variant should be within the current block, or if it should start a new one
-                            let pos = variant.position() as usize;
-                            if pos >= window_end.unwrap_or(usize::MAX) {
+                            let pos = loaded.variant().position() as usize;
+                            if !self.region_per_interval && pos >= window_end.unwrap_or(usize::MAX) {
                                 // we need to create a new block, this one is too far away to be included in the current
                                 let coordinates = Coordinates::new(
                                     chrom.clone(), window_start.unwrap() as u64, window_end.unwrap() as u64
                                 );
                                 let cr = match MultiRegion::new(
-                                    self.next_region_id, coordinates, variants, zygosities
+                                    self.next_region_id, coordinates, variants
                                 ) {
                                     Ok(cr) => cr,
                                     Err(e) => return Some(Err(e))
@@ -416,7 +507,6 @@ impl Iterator for RegionIterator {
 
                                 // now recent all our sentinels also
                                 variants = vec![vec![]; num_input_vcfs];
-                                zygosities = vec![vec![]; num_input_vcfs];
                                 window_start = None;
                                 // window_end = None;
                             }
@@ -424,24 +514,24 @@ impl Iterator for RegionIterator {
                             // now do any updates to the current block (which may be empty/new)
                             if window_start.is_none() {
                                 // this must be the first variant, set the window start
-                                window_start = Some((variant.position() as usize).saturating_sub(self.flank_size));
+                                window_start = Some((loaded.variant().position() as usize).saturating_sub(self.flank_size));
                             }
+
                             // adjust the end overlaps
-                            let ref_len = variant.ref_len();
+                            let ref_len = loaded.variant().ref_len();
                             let var_flank_end = (pos + ref_len + self.flank_size).min(chrom_length);
                             window_end = Some(match window_end {
                                 Some(current_end) => current_end.max(var_flank_end), // it is possible that an earlier variant is longer than this one
                                 None => var_flank_end
                             });
 
-                            // save the actual variant/zygosity
-                            variants[vcf_index].push(variant);
-                            zygosities[vcf_index].push(zygosity);
+                            // save the loaded variant
+                            variants[vcf_index].push(loaded);
                         },
                         Containment::After => {
                             // this means we reach the end of variants within this interval
                             // we need to put this variant back in front in case the next interval wants it
-                            joint_deque.push_front((vcf_index, variant, zygosity));
+                            joint_deque.push_front((vcf_index, loaded));
                             break;
                         },
                         Containment::Overlapping => {
@@ -458,12 +548,16 @@ impl Iterator for RegionIterator {
                     assert!(variants.iter().any(|v| !v.is_empty()));
 
                     // we need to create a new block, this one is too far away to be included in the current
-                    let coordinates = Coordinates::new(
-                        chrom.clone(), ws as u64, we as u64
-                    );
+                    let coordinates = if self.region_per_interval {
+                        // interval based regions use the interval bounds instead of the contained variant bounds
+                        Coordinates::new(chrom.clone(), interval.first as u64, interval.last as u64 + 1)
+                    } else {
+                        // compare & merge both use variant-based cluster spans, so use the window bounds
+                        Coordinates::new(chrom.clone(), ws as u64, we as u64)
+                    };
 
                     let cr = match MultiRegion::new(
-                        self.next_region_id, coordinates, variants, zygosities
+                        self.next_region_id, coordinates, variants
                     ) {
                         Ok(cr) => cr,
                         Err(e) => return Some(Err(e))
@@ -493,14 +587,14 @@ impl Iterator for RegionIterator {
 /// * `region` - the full region to load variants from
 /// * `enable_trimming` - Allows variants to get trimmed, removing extra bases from REF/ALT
 /// * `variant_length_band` - optional `(soft_max, hard_max)` event-length thresholds
-fn load_variants_in_region(
+pub fn load_variants_in_region(
     vcf_header: &vcf::Header,
     vcf_reader: &mut VcfReader<noodles::bgzf::io::Reader<File>>,
     sample_index: usize,
     region: &Region,
     enable_trimming: bool,
     variant_length_band: Option<(usize, usize)>
-) -> anyhow::Result<Vec<(Variant, PhasedZygosity)>> {
+) -> anyhow::Result<Vec<LoadedVariant>> {
     // first, check if the sequence name is in the index
     // this is does outside the Err(e) because of borrow checking
     let index = vcf_reader.index();
@@ -512,7 +606,7 @@ fn load_variants_in_region(
     };
 
     // now try to run the query
-    let mut ret: Vec<(Variant, PhasedZygosity)> = Default::default();
+    let mut ret: Vec<LoadedVariant> = Default::default();
     let query = match vcf_reader.query(vcf_header, region) {
         Ok(q) => q,
         Err(e) => {
@@ -550,9 +644,9 @@ fn load_variants_in_region(
         // add them to the list
         trace!("\tFound {variants:?}");
 
-        for (variant, zygosity) in variants.into_iter() {
-            if is_variant_contained(region, &variant) {
-                ret.push((variant, zygosity));
+        for loaded in variants.into_iter() {
+            if is_variant_contained(region, loaded.variant()) {
+                ret.push(loaded);
             }
         }
     }
@@ -560,13 +654,51 @@ fn load_variants_in_region(
     Ok(ret)
 }
 
-/// Given a pre-parsed variant record, this will convert it into `Variant` and `PhasedZygosity` types for a sample.
+/// Reads a sample `PS` value.
+/// A missing tag, a missing value, or `"."` is `None`.
+/// An integer is returned as `Some`.
+/// Anything else is an error.
+/// # Arguments
+/// * `raw` - the optional `PS` series value from the sample
+fn read_phase_set(
+    raw: Option<std::io::Result<Option<vcf::variant::record::samples::series::Value<'_>>>>
+) -> anyhow::Result<Option<u64>> {
+    // no PS tag, so it is missing
+    let Some(result) = raw else {
+        return Ok(None);
+    };
+
+    // try to parse the tag value
+    match result? {
+        None => Ok(None), // missing value, so it is missing
+        Some(vcf::variant::record::samples::series::Value::Integer(n)) => {
+            // convert to u64, which is the type we use
+            u64::try_from(n)
+                .map(Some)
+                .with_context(|| format!("PS value {n} is not an integer (u64)"))
+        },
+        Some(vcf::variant::record::samples::series::Value::String(text)) => {
+            // "." is a missing phase set, so it is missing
+            if text == "." {
+                return Ok(None);
+            }
+
+            // try to parse the text as an integer
+            text.parse::<u64>()
+                .map(Some)
+                .with_context(|| format!("PS value {text:?} is not an integer (u64)"))
+        },
+        Some(other) => bail!("PS value {other:?} is not an integer (u64)"),
+    }
+}
+
+/// Given a pre-parsed variant record, this will convert it into `LoadedVariant` type, which contains the variant, zygosity, and phase set.
 /// Note that this method currently split multi-ALT calls into multiple entries (e.g., 2|1 -> 2|0 and 0|1).
 /// # Arguments
 /// * `record` - the record to parse
-/// * `header` - the VCF header for the record
+/// * `header` - the VCF header
 /// * `sample_index` - index of the sample to pull genotypes from
-/// * `enable_trimming` - Allows variants to get trimmed, removing extra bases from REF/ALT
+/// * `enable_trimming` - allows variants to get trimmed, removing extra bases from REF/ALT
 /// * `variant_length_band` - optional `(soft_max, hard_max)` event-length thresholds
 fn parse_variant(
     record: &dyn vcf::variant::Record,
@@ -574,7 +706,7 @@ fn parse_variant(
     sample_index: usize,
     enable_trimming: bool,
     variant_length_band: Option<(usize, usize)>
-) -> anyhow::Result<Vec<(Variant, PhasedZygosity)>> {
+) -> anyhow::Result<Vec<LoadedVariant>> {
     // variant level column
     let chrom = record.reference_sequence_name(header)?;
     let pos = record.variant_start().ok_or(anyhow!("Missing POS"))??; // 1-based
@@ -586,6 +718,7 @@ fn parse_variant(
     let all_samples = record.samples()?;
     let sample = all_samples.iter().nth(sample_index)
         .ok_or_else(|| anyhow!("Missing sample fields at index {sample_index}"))?;
+    let phase_set = read_phase_set(sample.get(header, vcf_key::PHASE_SET))?;
     let gt = match sample.get(header, vcf_key::GENOTYPE).ok_or(anyhow!("Missing GT"))?? {
         Some(vcf::variant::record::samples::series::Value::Genotype(genotype)) => genotype,
         None => {
@@ -667,7 +800,7 @@ fn parse_variant(
         }
 
         // save the variant
-        ret.push((variant, zygosity));
+        ret.push(LoadedVariant::new(variant, zygosity, phase_set));
     }
     Ok(ret)
 }
@@ -873,6 +1006,20 @@ fn classify_allele_length(event_length: usize, soft_max: usize, hard_max: usize)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An integer PS is kept, including 0, a missing value is None, and a non-integer is rejected.
+    #[test]
+    fn test_phase_set_integer_or_missing() {
+        let integer = |n| read_phase_set(Some(Ok(Some(vcf::variant::record::samples::series::Value::Integer(n)))));
+        let text = |s: &str| read_phase_set(Some(Ok(Some(vcf::variant::record::samples::series::Value::String(s.into())))));
+        assert_eq!(integer(2473538).unwrap(), Some(2_473_538));
+        assert_eq!(integer(0).unwrap(), Some(0));
+        assert!(integer(-1).is_err());
+        assert_eq!(text(".").unwrap(), None);
+        assert_eq!(text("42").unwrap(), Some(42));
+        assert_eq!(text("0").unwrap(), Some(0));
+        assert!(text("block-a").is_err());
+    }
 
     /// Event length at the soft max is required, between the limits is optional, and above the hard max is dropped.
     #[test]

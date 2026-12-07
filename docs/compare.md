@@ -56,6 +56,7 @@ Any other option stays at the value from the command line.
 # Output files
 ## Summary statistics file
 The summary statistics file (`summary.tsv`) is a TSV output containing high-level summary metrics for the comparison including variant counts and distance metrics.
+The file starts with `##key=value` header rows for `aardvark_version`, `datetime`, and `command`, followed by the column names and data rows.
 
 ### Fields
 * `compare_label` - A user-provided comparison label that is just passed through to this output. Specified via `--compare-label` option.
@@ -145,6 +146,7 @@ The following files are currently created when this option is specified:
 
 ### Region sequence file
 This file captures the constructed haplotype sequences for each region.
+Like the summary statistics file, it starts with `##key=value` header rows for `aardvark_version`, `datetime`, and `command`.
 Any sequence column after `ref_seq` may be written as `={column}` when it is identical to an earlier column.
 If several earlier columns match, the earliest one is used.
 
@@ -167,6 +169,7 @@ region_id	coordinates	ref_seq	truth_seq1	truth_seq2	query_seq1	query_seq2
 
 ### Region summary file
 This file captures summary metrics for each discrete region, similar to the overall summary statistics file.
+It starts with the same `##key=value` header rows.
 
 Fields:
 * `region_id` - A unique region identifier corresponding to the `RI` field of the [labeled VCFs](#vcf-details)

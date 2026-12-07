@@ -9,3 +9,5 @@ pub mod core;
 pub mod compare;
 /// The merge CLI subcommand
 pub mod merge;
+/// The phase-compare CLI subcommand
+pub mod phase_compare;

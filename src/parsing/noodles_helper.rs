@@ -124,6 +124,24 @@ impl LoadedBed {
         })
     }
 
+    /// Merges overlapping intervals on each chromosome, so that no two intervals share a base.
+    /// A shared endpoint is an overlap, and intervals separated by one base stay separate.
+    pub fn collapse_overlapping_intervals(&mut self) {
+        for (_chrom, interval_set) in self.chrom_lookup.iter_mut() {
+            // the intervals are already sorted by (first, last)
+            let mut collapsed: Vec<coitrees::Interval<()>> = Vec::with_capacity(interval_set.len());
+            for interval in interval_set.iter() {
+                match collapsed.last_mut() {
+                    Some(previous) if interval.first <= previous.last => {
+                        previous.last = previous.last.max(interval.last);
+                    },
+                    _ => collapsed.push(*interval),
+                }
+            }
+            *interval_set = collapsed;
+        }
+    }
+
     /// Get the entry as the specified index, returning both the chromosome (key) and the sorted interval set
     pub fn get_index(&self, index: usize) -> Option<(&String, &Vec<coitrees::Interval<()>>)> {
         self.chrom_lookup.get_index(index)
@@ -161,6 +179,30 @@ pub fn get_vcf_sample_name(vcf_fn: &Path, index: usize) -> anyhow::Result<String
         .clone();
 
     Ok(sample_name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Overlapping and shared-endpoint intervals merge, and intervals one base apart stay separate.
+    #[test]
+    fn test_collapse_overlapping_intervals() {
+        let mut chrom_lookup: IndexMap<String, Vec<coitrees::Interval<()>>> = Default::default();
+        chrom_lookup.insert(
+            "chr1".to_string(),
+            vec![(0, 10), (5, 12), (12, 20), (22, 30), (23, 25)].into_iter()
+                .map(|(first, last)| coitrees::Interval::new(first, last, ()))
+                .collect()
+        );
+        let mut bed = LoadedBed { chrom_lookup };
+        bed.collapse_overlapping_intervals();
+
+        let collapsed: Vec<(i32, i32)> = bed.get_index(0).unwrap().1.iter()
+            .map(|i| (i.first, i.last))
+            .collect();
+        assert_eq!(collapsed, vec![(0, 20), (22, 30)]);
+    }
 }
 
 // TODO: we might want some end-to-end tests here eventually, but we are getting identical results atm so I'm less concerned

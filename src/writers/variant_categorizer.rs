@@ -15,9 +15,9 @@ use std::path::{Path, PathBuf};
 
 use crate::data_types::compare_benchmark::CompareBenchmark;
 use crate::data_types::compare_region::CompareRegion;
+use crate::data_types::loaded_variant::LoadedVariant;
 use crate::data_types::phase_enums::PhasedZygosity;
 use crate::data_types::variant_metrics::{Classification, VariantMetrics, VariantSource};
-use crate::data_types::variants::Variant;
 
 pub const BENCHMARK_DECISION_KEY: &str = "BD";
 pub const EXPECTED_ALLELE_KEY: &str = "EA";
@@ -154,14 +154,14 @@ impl VariantCategorizer {
                 if region.truth_variants().len() != benchmark.truth_variant_data().len() {
                     bail!("Region and benchmark truth lengths are different for B#{}", region.region_id());
                 }
-                self.write_variants(VariantSource::Truth, region.region_id(), region.coordinates().chrom(), region.truth_variants(), region.truth_zygosity(), benchmark.truth_variant_data())?;
+                self.write_variants(VariantSource::Truth, region.region_id(), region.coordinates().chrom(), region.truth_variants(), benchmark.truth_variant_data())?;
             },
             VariantSource::Query => {
                 // sanity check then write it
                 if region.query_variants().len() != benchmark.query_variant_data().len() {
                     bail!("Region and benchmark query lengths are different for B#{}", region.region_id());
                 }
-                self.write_variants(VariantSource::Query, region.region_id(), region.coordinates().chrom(), region.query_variants(), region.query_zygosity(), benchmark.query_variant_data())?;
+                self.write_variants(VariantSource::Query, region.region_id(), region.coordinates().chrom(), region.query_variants(), benchmark.query_variant_data())?;
             },
         }
         Ok(())
@@ -173,12 +173,13 @@ impl VariantCategorizer {
     /// * `region_id` - passed through to FORMAT:RI
     /// * `chrom` - chromosome
     /// * `variants` - the variants that were parsed from the input, not necessarily identical to the input VCF
-    /// * `zygosity` - the parsed zygosity from the input VCF
     /// * `bench_data` - the comparison data, which determines whether the variant is a TP, FN, or FP. `Excluded` entries are omitted.
-    fn write_variants(&mut self, source: VariantSource, region_id: u64, chrom: &str, variants: &[Variant], zygosity: &[PhasedZygosity], bench_data: &[VariantMetrics]) -> anyhow::Result<()> {
+    fn write_variants(&mut self, source: VariantSource, region_id: u64, chrom: &str, variants: &[LoadedVariant], bench_data: &[VariantMetrics]) -> anyhow::Result<()> {
         // make sure we didn't do something stupid
         assert_eq!(self.source, source);
-        for ((variant, &zygosity), bd) in variants.iter().zip(zygosity.iter()).zip(bench_data.iter()) {
+        for (loaded, bd) in variants.iter().zip(bench_data.iter()) {
+            let variant = loaded.variant();
+            let zygosity = loaded.zygosity();
             if bd.classification() == Classification::Excluded {
                 continue;
             }

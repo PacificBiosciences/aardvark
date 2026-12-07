@@ -1,3 +1,11 @@
+# v1.3.0
+## Changes
+- Adds the `phase-compare` command that compares the phasing of a truth set to a query set. See [phase compare](./docs/phase_compare.md) for details on usage. The default distance window is 2.5 Mbp.
+- **Breaking change**: All TSV outputs have been standardized to include a header section containing the `##aardvark_version`, `##datetime`, and `##command` rows. Additional header rows may be added in the future, but they will always start with `##`.
+
+## Fixed
+- `metric_f1` is now `0.0` when both recall and precision are zero. This case was previously written as `NaN`.
+
 # v1.2.0
 ## Changes
 - Adds `--preset` (`-p`) option to `compare`, providing recommended settings for different sizes of variation. See [recommended settings](./docs/recommended_settings.md) for details on each preset.

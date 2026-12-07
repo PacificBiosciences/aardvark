@@ -7,6 +7,7 @@ use std::path::Path;
 
 use crate::cli::compare::CompareSettings;
 use crate::cli::merge::MergeSettings;
+use crate::cli::phase_compare::PhaseCompareSettings;
 
 lazy_static! {
     /// Stores the full version string we plan to use, which is generated in build.rs
@@ -39,7 +40,9 @@ pub enum Commands {
     /// Core function for measuring a query VCF relative to a truth VCF
     Compare(Box<CompareSettings>),
     /// Compares and merges variants from different VCF files
-    Merge(Box<MergeSettings>)
+    Merge(Box<MergeSettings>),
+    /// Scores pairwise phase relationships between a query VCF and a truth VCF
+    PhaseCompare(Box<PhaseCompareSettings>)
 }
 
 pub fn get_cli() -> Cli {

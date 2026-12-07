@@ -9,6 +9,7 @@ The waffle solver contains the main entry point for the compare command, with ex
 ```rust
 use aardvark_bio::data_types::compare_region::CompareRegion;
 use aardvark_bio::data_types::coordinates::Coordinates;
+use aardvark_bio::data_types::loaded_variant::LoadedVariant;
 use aardvark_bio::data_types::phase_enums::PhasedZygosity;
 use aardvark_bio::data_types::variants::Variant;
 use aardvark_bio::data_types::summary_metrics::{SummaryGtMetrics, SummaryMetrics};
@@ -25,19 +26,19 @@ reference_genome.add_contig(
 // create a problem to solve; this is a simple SNV in the middle of the sequence
 let coordinates = Coordinates::new("mock_chr1".to_string(), 0, 10); // ACCGTTACCA
 let truth_variants = vec![
-    Variant::new_snv(0, 2, b"C".to_vec(), b"G".to_vec()).unwrap()
-];
-let truth_zygosity = vec![
-    PhasedZygosity::PhasedHet10
+    LoadedVariant::new(
+        Variant::new_snv(0, 2, b"C".to_vec(), b"G".to_vec()).unwrap(),
+        PhasedZygosity::PhasedHet10,
+        None
+    )
 ];
 
 // create a query set that is the same as the truth set
 let query_variants = truth_variants.clone();
-let query_zygosity = truth_zygosity.clone();
 
 // put it all into a CompareRegion object for the solver
 let problem = CompareRegion::new(
-    0, coordinates, truth_variants, truth_zygosity, query_variants, query_zygosity
+    0, coordinates, truth_variants, query_variants
 ).unwrap();
 
 // solve the problem
@@ -75,6 +76,8 @@ pub mod exact_gt_optimizer;
 pub mod merge_solver;
 /// Tooling for parsing input files into meaningful structs / data
 pub mod parsing;
+/// Scores pairwise phase relationships inside a distance window
+pub mod phase_solver;
 /// Optimizes query sequence relative to truth
 pub mod query_optimizer;
 /// Contains generic utility functions
